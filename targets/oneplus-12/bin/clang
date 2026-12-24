@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""clang для сборки seL4 через zig: переводит флаги, которые zig cc называет иначе."""
+import os, sys
+out, args, i = [], sys.argv[1:], 0
+while i < len(args):
+    a = args[i]
+    if a in ("-target", "--target"):
+        i += 1
+    elif a.startswith(("--target=", "-march=", "-mcpu=", "-mtune=")):
+        pass
+    else:
+        out.append(a)
+    i += 1
+if "-E" in out:                 # у clang -E сильнее -c, у zig побеждает последний
+    out = [a for a in out if a != "-c"]
+if "-Wl,-n" in out:             # компоновка ядра: zig cc не знает -n, а его ld.lld знает
+    ld, j = ["-static"], 0
+    while j < len(out):
+        a = out[j]
+        if a.startswith("-Wl,"):
+            ld += a[4:].split(",")
+        elif a in ("-o", "-T"):
+            ld += [a, out[j + 1]]; j += 1
+        elif not a.startswith("-"):
+            ld.append(a)
+        j += 1
+    os.execvp("zig", ["zig", "ld.lld", *ld])
+# zig передаёт возможности процессора явно и этим отменяет -mgeneral-regs-only:
+# для C убираем FP/NEON сами (ассемблерные файлы ядра сохраняют регистры FPU).
+cpu = "cortex_a55"
+if "-mgeneral-regs-only" in out and any(a.endswith(".c") for a in out):
+    cpu = "generic-neon-fp_armv8"    # у cortex_a55 aes/sha2/rdm включают NEON обратно
+os.execvp("zig", ["zig", "cc", "-target", "aarch64-freestanding-none", "-mcpu=" + cpu,
+                  "-fno-sanitize=all", *out])

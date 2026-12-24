@@ -1,0 +1,37 @@
+/dts-v1/;
+/* OnePlus 12 (SM8650): адреса из живого device tree. RAM ядра лежит в блоке a8000000..b0000000, который ABL отводит под загружаемое ядро. */
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+    compatible = "oneplus,waffle", "qcom,sm8650";
+    chosen {
+        seL4,kernel-devices = &gic, &timer, &console;
+        stdout-path = &console;
+    };
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x0>; };
+    };
+    psci { compatible = "arm,psci-1.0"; method = "smc"; };
+    /* Полоса экрана ядра: строки 1600..1872 буфера 1440x3168 ARGB. */
+    console: fb-console@d59ca000 {
+        compatible = "violet,fb-console";
+        reg = <0x0 0xd59ca000 0x0 0x180000>;
+    };
+    memory@aa000000 {
+        device_type = "memory";
+        reg = <0x0 0xaa000000 0x0 0x04000000>;
+    };
+    gic: interrupt-controller@17100000 {
+        compatible = "arm,gic-v3";
+        #interrupt-cells = <3>;
+        interrupt-controller;
+        reg = <0x0 0x17100000 0x0 0x10000>, <0x0 0x17180000 0x0 0x40000>;
+    };
+    timer: timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 0xf08>, <1 14 0xf08>, <1 11 0xf08>, <1 10 0xf08>;
+    };
+};

@@ -1,0 +1,300 @@
+/* Первый запуск своего кода на OnePlus 12 (SM8650, "waffle").
+ *
+ * Ничего не пишет на накопитель. Лог кладёт в консольную зону ramoops, которую
+ * Android после тёплой перезагрузки показывает в /sys/fs/pstore, и печатает его
+ * на экране в буфере загрузочной картинки: на PJD110 RAM между запусками не
+ * сохранилась. Через HOLD_S секунд сам перезагружает телефон.
+ */
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned char u8;
+
+#ifdef PROBE_QEMU
+#define LOG_PA      0x7f000000ul
+#define SMCCC       "hvc #0"
+#define HOLD_S      20
+#define FB_PA       0x50000000ul
+#else
+/* /sys/module/ramoops/parameters: mem_address, console_size (ftrace и dmesg = 0). */
+#define LOG_PA      0xbfe5c0000ul
+#define SMCCC       ".inst 0xd4000003"  /* smc #0: ассемблер zig требует для него el3 */
+#define HOLD_S      60
+#define FB_PA       SPLASH_PA
+#endif
+#define LOG_SIZE    0x40000u
+#define PRZ_SIG     0x43474244u
+
+/* Живой device tree: splash_region. */
+#define SPLASH_PA   0xd5100000ul
+
+#include "font.h"
+
+/* simplefb из mainline-порта этой модели: 1440x3168 ARGB8888. */
+enum { FB_W = 1440, FB_H = 3168, GW = 16, GH = 32, MARGIN = 160 };
+#define BG 0xff2a1250u
+#define FG 0xfff4ecd8u
+static u32 cx, cy = MARGIN;
+
+static void fb_clear(void) {
+    /* ABL рисовал через кеш: его грязные строки не должны лечь поверх нашей картинки. */
+    u64 ctr; __asm__("mrs %0, ctr_el0" : "=r"(ctr));
+    for (u64 a = FB_PA; a < FB_PA + (u64)FB_W * FB_H * 4; a += 4ul << (ctr >> 16 & 15))
+        __asm__ volatile("dc civac, %0" :: "r"(a));
+    __asm__ volatile("dsb sy" ::: "memory");
+    volatile u64 *p = (volatile u64 *)FB_PA;
+    for (u64 i = 0; i < (u64)FB_W * FB_H / 2; i++) p[i] = (u64)BG << 32 | BG;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void fb_putc(char c) {
+    if (c == '\n' || cx + GW > FB_W - 32) {
+        cx = 0; cy += GH;
+        if (cy + GH > FB_H - MARGIN) cy = MARGIN;
+        for (u32 y = 0; y < GH; y++)
+            for (u32 x = 0; x < FB_W; x++) ((volatile u32 *)FB_PA)[(u64)(cy + y) * FB_W + x] = BG;
+        if (c == '\n') return;
+    }
+    if (c < 32 || c > 126) c = '?';
+    for (u32 y = 0; y < GH; y++) {
+        u32 bits = font[c - 32][y];
+        volatile u32 *row = (volatile u32 *)FB_PA + (u64)(cy + y) * FB_W + 32 + cx;
+        for (u32 x = 0; x < GW; x++) if (bits >> (15 - x) & 1) row[x] = FG;
+    }
+    cx += GW;
+}
+
+struct prz { volatile u32 sig, start, size; volatile u8 data[]; };
+static u32 len;
+
+static void sync(void) {
+    struct prz *z = (struct prz *)LOG_PA;
+    z->start = len;
+    z->size = len;
+    z->sig = PRZ_SIG;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void putch(char c) {
+    if (len < LOG_SIZE - 16) ((struct prz *)LOG_PA)->data[len++] = (u8)c;
+    fb_putc(c);
+#ifdef PROBE_QEMU
+    *(volatile u32 *)0x09000000ul = (u8)c;
+#endif
+}
+static void puts_(const char *s) { while (*s) putch(*s++); sync(); }
+static void hex(u64 v) {
+    int seen = 0;
+    putch('0'); putch('x');
+    for (int sh = 60; sh >= 0; sh -= 4) {
+        u32 d = (v >> sh) & 15;
+        if (d || seen || !sh) { putch((char)(d < 10 ? '0' + d : 'a' + d - 10)); seen = 1; }
+    }
+}
+static void kv(const char *k, u64 v) { puts_(k); hex(v); puts_("\n"); }
+
+static u64 smc(u64 fn, u64 a, u64 b) {
+    register u64 x0 __asm__("x0") = fn;
+    register u64 x1 __asm__("x1") = a;
+    register u64 x2 __asm__("x2") = b;
+    register u64 x3 __asm__("x3") = 0;
+    __asm__ volatile(SMCCC : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
+        "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+        "x15", "x16", "x17", "memory");
+    return x0;
+}
+static u64 now(void) { u64 v; __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static u64 freq(void) { u64 v; __asm__("mrs %0, cntfrq_el0" : "=r"(v)); return v; }
+static void wait_ms(u64 ms) { u64 end = now() + freq() / 1000 * ms; while (now() < end) ; }
+
+static void reset(void) {
+    puts_("violet-probe: reset\n");
+    smc(0xc4000012, 0, 0);          /* PSCI SYSTEM_RESET2, тёплая: сохраняет RAM */
+    puts_("violet-probe: warm reset refused\n");
+    smc(0x84000009, 0, 0);          /* PSCI SYSTEM_RESET */
+}
+
+
+static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+static int same(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static int starts(const char *a, const char *b) {
+    while (*b) if (*a++ != *b++) return 0;
+    return 1;
+}
+
+/* Печатает память, резервы и initrd: по ним раскладывается образ seL4. */
+static void dump_fdt(u64 pa) {
+    const u8 *f = (const u8 *)pa;
+    if ((pa & 7) || !pa || be32(f) != 0xd00dfeed) { puts_("fdt: no magic\n"); return; }
+    kv("fdt size=", be32(f + 4));
+    const u8 *p = f + be32(f + 8), *end = p + be32(f + 36);
+    const char *str = (const char *)f + be32(f + 12);
+    int depth = 0, in_memory = 0, in_reserved = 0, in_chosen = 0;
+    const char *node = "";
+    while (p < end) {
+        u32 t = be32(p); p += 4;
+        if (t == 1) {
+            node = (const char *)p;
+            u32 n = 0; while (p[n]) n++;
+            p += (n + 4) & ~3u;
+            if (++depth == 2) {
+                in_memory = starts(node, "memory");
+                in_reserved = same(node, "reserved-memory");
+                in_chosen = same(node, "chosen");
+            }
+        } else if (t == 2) {
+            if (depth-- == 2) in_memory = in_reserved = in_chosen = 0;
+        } else if (t == 3) {
+            u32 n = be32(p); const char *name = str + be32(p + 4); p += 8;
+            if ((in_memory || (in_reserved && depth == 3)) && same(name, "reg")) {
+                puts_(node); putch(':');
+                for (u32 i = 0; i + 16 <= n; i += 16) {
+                    putch(' '); hex((u64)be32(p + i) << 32 | be32(p + i + 4));
+                    putch('+'); hex((u64)be32(p + i + 8) << 32 | be32(p + i + 12));
+                }
+                puts_("\n");
+            } else if (in_chosen && depth == 2 && starts(name, "linux,initrd")) {
+                puts_(name); kv(" ", n == 8 ? (u64)be32(p) << 32 | be32(p + 4) : be32(p));
+            }
+            p += (n + 3) & ~3u;
+        } else if (t == 9) break;
+        else if (t != 4) { kv("fdt: bad token ", t); break; }
+    }
+}
+
+/* Дисплейный блок не трогаем: ABL оставляет экран обновляться самостоятельно (так же живёт
+ * simplefb в mainline-порте), а ручной CTL_START обрывает кадры и замораживает картинку. */
+
+/* Держит текст на экране, кормит сторожа. */
+static void hold(void) {
+    for (int i = 0; i < HOLD_S; i++) {
+        wait_ms(1000);
+#ifndef PROBE_QEMU
+        smc(0x86000007, 0, 0);      /* VIRT_WDT_PET */
+#endif
+    }
+}
+
+void probe_fault(u64 esr, u64 elr, u64 far) {
+    kv("FAULT esr=", esr); kv("  elr=", elr); kv("  far=", far);
+    hold();
+    reset();
+}
+
+#ifdef SEL4_LOADER
+/* ---- Запуск seL4: ядро и первая программа лежат внутри образа ---- */
+#ifdef PROBE_QEMU
+#define KRAM_PA 0x6a000000ul
+#else
+#define KRAM_PA 0xaa000000ul        /* memory@ в sel4/board.dts */
+#endif
+#define KRAM_SIZE 0x04000000ul
+#define ROOT_PA   (KRAM_PA + 0x400000ul)
+#define ROOT_VA   0x400000ul        /* root.ld */
+#define MAIR      0x0000bbff440c0400ul
+
+extern const u8 kernel_elf[], kernel_elf_end[], root_bin[], root_bin_end[];
+void enter_kernel(u64 ui_p, u64 ui_end, u64 pv, u64 entry, u64 dtb, u64 dtb_size, u64 kernel,
+                  const u64 *regs);
+
+static u64 lo0[512] __attribute__((aligned(4096))), lo1[512] __attribute__((aligned(4096))),
+           lo2[512] __attribute__((aligned(4096))), hi0[512] __attribute__((aligned(4096))),
+           hi1[512] __attribute__((aligned(4096))), hi2[512] __attribute__((aligned(4096)));
+
+static void die(const char *why) { puts_("STOP: "); puts_(why); puts_("\n"); hold(); reset(); }
+static u64 le(const u8 *p, int n) { u64 v = 0; while (n--) v = v << 8 | p[n]; return v; }
+
+static void cache(u64 a, u64 end, int clean) {
+    u64 ctr; __asm__("mrs %0, ctr_el0" : "=r"(ctr));
+    u64 line = 4ul << (ctr >> 16 & 15);
+    __asm__ volatile("dsb sy");
+    for (a &= ~(line - 1); a < end; a += line)
+        if (clean) __asm__ volatile("dc civac, %0" :: "r"(a));
+        else __asm__ volatile("dc ivac, %0" :: "r"(a));
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void copy(u64 dst, const u8 *src, u64 n) {
+    u64 i = 0;
+    if (!((dst | (u64)src) & 7)) for (; i + 8 <= n; i += 8) *(volatile u64 *)(dst + i) = *(const volatile u64 *)(src + i);
+    for (; i < n; i++) *(volatile u8 *)(dst + i) = src[i];
+}
+static void zero(u64 dst, u64 n) {
+    for (; n && (dst & 7); n--) *(volatile u8 *)dst++ = 0;
+    for (; n >= 8; n -= 8, dst += 8) *(volatile u64 *)dst = 0;
+    for (; n; n--) *(volatile u8 *)dst++ = 0;
+}
+static int overlaps(u64 a, u64 b) { return a < KRAM_PA + KRAM_SIZE && b > KRAM_PA; }
+
+static void start_sel4(u64 fdt, u64 img0, u64 img1) {
+    if (overlaps(img0, img1)) die("loader sits in the kernel's RAM");
+    if (overlaps(fdt, fdt + be32((const u8 *)fdt + 4))) die("device tree sits in the kernel's RAM");
+    u64 root_end = ROOT_PA + (u64)(root_bin_end - root_bin);
+    cache(KRAM_PA, root_end, 1);
+
+    const u8 *e = kernel_elf;
+    if (be32(e) != 0x7f454c46 || le(e + 18, 2) != 183) die("bad kernel ELF");
+    u64 entry = le(e + 24, 8), phoff = le(e + 32, 8), vbase = ~0ul, pbase = ~0ul;
+    for (u64 i = 0; i < le(e + 56, 2); i++) {
+        const u8 *ph = e + phoff + i * le(e + 54, 2);
+        if (le(ph, 4) != 1) continue;
+        u64 off = le(ph + 8, 8), va = le(ph + 16, 8), pa = le(ph + 24, 8), fs = le(ph + 32, 8), ms = le(ph + 40, 8);
+        if (pa < KRAM_PA || pa + ms > ROOT_PA) die("kernel segment outside its RAM");
+        copy(pa, e + off, fs); zero(pa + fs, ms - fs);
+        if (va < vbase) { vbase = va; pbase = pa; }
+    }
+    copy(ROOT_PA, root_bin, (u64)(root_bin_end - root_bin));
+    kv("kernel va=", vbase); kv("kernel pa=", pbase); kv("kernel entry=", entry);
+    if ((vbase | pbase) & 0x1fffff) die("kernel is not 2 MiB aligned");
+
+    /* Отображаем только себя и RAM ядра: рядом лежит память TrustZone. */
+    const u64 flags = 1ul | 1ul << 10 | 3ul << 8;               /* блок, AF, inner shareable */
+    if ((img0 >> 30) != ((img1 - 1) >> 30)) die("loader crosses 1 GiB");
+    lo0[img0 >> 39 & 511] = (u64)lo1 | 3;
+    lo1[img0 >> 30 & 511] = (u64)lo2 | 3;
+    for (u64 a = img0 & ~0x1ffffful; a < img1; a += 0x200000) lo2[a >> 21 & 511] = a | 3ul << 2 | flags;
+    hi0[vbase >> 39 & 511] = (u64)hi1 | 3;
+    hi1[vbase >> 30 & 511] = (u64)hi2 | 3;
+    for (u64 a = 0; a < KRAM_SIZE; a += 0x200000)
+        hi2[((vbase + a) >> 21) & 511] = (pbase + a) | 4ul << 2 | flags;
+
+    cache(KRAM_PA, root_end, 0);
+    cache(img0, img1, 0);
+    u64 mmfr0; __asm__("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+    u64 ips = mmfr0 & 15; if (ips > 5) ips = 5;
+    u64 tcr = 16ul | 1ul << 8 | 1ul << 10 | 3ul << 12 | 16ul << 16 | 1ul << 24 | 1ul << 26 |
+              3ul << 28 | 2ul << 30 | ips << 32 | ((mmfr0 >> 4 & 15) == 2 ? 1ul << 36 : 0);
+    static u64 regs[4];
+    regs[0] = MAIR; regs[1] = tcr; regs[2] = (u64)lo0; regs[3] = (u64)hi0;
+    puts_("loader: entering seL4\n");
+    enter_kernel(ROOT_PA, root_end, ROOT_PA - ROOT_VA, ROOT_VA, 0, 0, entry, regs);
+}
+#endif
+
+void probe_main(u64 fdt, u64 img0, u64 img1) {
+    u64 v;
+    fb_clear();
+    puts_("\nviolet-probe: OnePlus 12 alive\n");
+    __asm__("mrs %0, CurrentEL" : "=r"(v)); kv("el=", v >> 2);
+    __asm__("mrs %0, midr_el1" : "=r"(v)); kv("midr=", v);
+    __asm__("mrs %0, mpidr_el1" : "=r"(v)); kv("mpidr=", v);
+    __asm__("mrs %0, sctlr_el1" : "=r"(v)); kv("sctlr_el1=", v);
+    __asm__("mrs %0, id_aa64mmfr0_el1" : "=r"(v)); kv("mmfr0=", v);
+    __asm__("mrs %0, id_aa64pfr0_el1" : "=r"(v)); kv("pfr0=", v);
+    kv("cntfrq=", freq());
+    kv("fdt=", fdt); kv("image=", img0); kv("image_end=", img1);
+    kv("psci=", smc(0x84000000, 0, 0));
+#ifndef PROBE_QEMU
+    /* Сторож Gunyah (gh_virt_wdt.c): зависание закончится перезагрузкой. */
+    kv("wdt time=", smc(0x86000008, 60000, 65000));
+    kv("wdt on=", smc(0x86000005, WDT_ENABLE, 0));
+#endif
+    dump_fdt(fdt);
+#ifdef SEL4_LOADER
+    __asm__("mrs %0, CurrentEL" : "=r"(v));
+    if (v >> 2 != 1) die("not at EL1");
+    start_sel4(fdt, img0, img1);
+#endif
+    puts_("violet-probe: done\n");
+    hold();
+    reset();
+}

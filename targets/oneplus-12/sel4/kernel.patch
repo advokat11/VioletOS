@@ -1,0 +1,393 @@
+diff -ruN a/include/drivers/timer/arm_generic.h b/include/drivers/timer/arm_generic.h
+--- a/include/drivers/timer/arm_generic.h	2026-12-24 12:12:38.195567433 +0300
++++ b/include/drivers/timer/arm_generic.h	2026-12-24 12:46:46.733471539 +0300
+@@ -39,8 +39,34 @@
+ }
+ #else /* CONFIG_KERNEL_MCS */
+ #include <arch/machine/timer.h>
++#ifdef ENABLE_SMP_SUPPORT
++#include <mode/smp/smp.h>
++#endif
+ static inline void resetTimer(void)
+ {
++#ifdef CONFIG_PLAT_WAFFLE
++#include <waffle_timeout.h>
++#if VIOLET_WAFFLE_EL1_TIMEOUT_TICKS > 0
++    extern void halt(void);
++    static unsigned long violet_ticks = 0;
++#ifdef ENABLE_SMP_SUPPORT
++    if (getCurrentCPUIndex() == 0)
++#endif
++    {
++        extern void violet_pet(void);
++        if (violet_ticks % 1000 == 0) {
++            violet_pet();
++        }
++        violet_ticks++;
++        if (violet_ticks >= (unsigned long)VIOLET_WAFFLE_EL1_TIMEOUT_TICKS)
++        {
++            extern word_t violet_alive;
++            violet_alive = 1;
++            halt();
++        }
++    }
++#endif
++#endif
+     SYSTEM_WRITE_WORD(CNT_TVAL, TIMER_RELOAD);
+     /* Ensure that the timer deasserts the IRQ before GIC EOIR/DIR.
+      * This is sufficient to remove the pending state from the GICR
+diff -ruN a/src/arch/arm/64/c_traps.c b/src/arch/arm/64/c_traps.c
+--- a/src/arch/arm/64/c_traps.c	2026-12-24 12:12:38.198158135 +0300
++++ b/src/arch/arm/64/c_traps.c	2026-12-24 12:35:11.202953624 +0300
+@@ -111,6 +111,10 @@
+ 
+ void VISIBLE c_handle_invalid_vector_entry(word_t vect_offset, word_t pc)
+ {
++#ifdef CONFIG_PRINTING
++    extern word_t violet_fatal;
++    violet_fatal = 20 + (vect_offset >> 7);
++#endif
+     printf("\n\nKERNEL INVALID VECTOR ENTRY!\n");
+     printf("Vector: 0x%"SEL4_PRIx_word" (%s)\n", vect_offset, vect_offset_to_name(vect_offset));
+     printf("Fault attributed to program counter: 0x%"SEL4_PRIx_word"\n", pc);
+diff -ruN a/src/arch/arm/64/idle.c b/src/arch/arm/64/idle.c
+--- a/src/arch/arm/64/idle.c	2026-12-24 12:12:38.198175084 +0300
++++ b/src/arch/arm/64/idle.c	2026-12-24 13:01:11.589225070 +0300
+@@ -7,19 +7,70 @@
+ #include <config.h>
+ #include <mode/machine.h>
+ #include <api/debug.h>
++#include <kernel/stack.h>
++
++#include <waffle_timeout.h>
++unsigned long violet_regs[8] VISIBLE;
++void violet_pet(void);
++void violet_pet(void)
++{
++    /* Gunyah VIRT_WDT_PET */
++    register unsigned long p0 __asm__("x0") = 0x86000007ul;
++    register unsigned long p1 __asm__("x1") = 0;
++    register unsigned long p2 __asm__("x2") = 0;
++    __asm__ volatile(".inst " VIOLET_PSCI_INST : "+r"(p0), "+r"(p1), "+r"(p2) :
++                     : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++                     "x13", "x14", "x15", "x16", "x17", "memory");
++}
+ 
+ /** DONT_TRANSLATE */
+ void NORETURN NO_INLINE VISIBLE halt(void)
+ {
+-    /* halt is actually, idle thread without the interrupts */
+     MSR("daif", (DAIF_DEBUG | DAIF_SERROR | DAIF_IRQ | DAIF_FIRQ));
+-
+ #ifdef CONFIG_PRINTING
+-    printf("halting...");
+-#ifdef CONFIG_DEBUG_BUILD
+-    debug_printKernelEntryReason();
++    extern void violet_fb_big(void);
++    /* Without CONFIG_DEBUG_BUILD exceptions halt silently: show the registers ourselves. */
++    unsigned long esr, elr, far;
++    __asm__ volatile("mrs %0, esr_el1; mrs %1, elr_el1; mrs %2, far_el1" : "=r"(esr), "=r"(elr), "=r"(far));
++    extern word_t violet_alive;
++    if (violet_alive) {
++        printf("\nOK: planned stop, rebooting\n");
++    } else {
++        printf("\nESR %x PC %x FAR %x\n", (unsigned int)esr, (unsigned int)elr, (unsigned int)far);
++        printf("SP %x LR %x\n", (unsigned int)violet_regs[0], (unsigned int)violet_regs[1]);
++        printf("A %x %x\n", (unsigned int)violet_regs[2], (unsigned int)violet_regs[3]);
++        printf("B %x %x\n", (unsigned int)violet_regs[4], (unsigned int)violet_regs[5]);
++    }
++    violet_fb_big();
+ #endif
++    /* Leave the message on screen for a time that tells the reason (violet_code), then reset. */
++    unsigned long hz, t0, t;
++    __asm__ volatile("mrs %0, cntfrq_el0; isb; mrs %1, cntvct_el0" : "=r"(hz), "=r"(t0));
++    unsigned long pet = t0, hold = 3;
++#ifdef CONFIG_PRINTING
++    extern word_t violet_code(void);
++    if (violet_alive) {
++        hold = 5;
++    } else if (esr) {
++        /* kernel exception: 30 + 2 * bits seconds. 1: LR is 0, 2: its stack slot is 0,
++         * 4: the slot differs after clean+invalidate, 8: SP is outside the kernel stack. */
++        unsigned long top = (unsigned long)kernel_stack_alloc + BIT(CONFIG_KERNEL_STACK_BITS);
++        hold = 30 + 2 * ((violet_regs[1] == 0) + 2 * (violet_regs[3] == 0) +
++                         4 * (violet_regs[3] != violet_regs[5]) +
++                         8 * (violet_regs[0] > top || violet_regs[0] < top - BIT(CONFIG_KERNEL_STACK_BITS)));
++    } else {
++        hold = 75 + 2 * violet_code();
++    }
+ #endif
++    do {
++        __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
++        if (t - pet > hz) {
++            pet = t;
++            violet_pet();
++        }
++    } while (t - t0 < hold * hz);
++    register unsigned long x0 __asm__("x0") = 0x84000009ul;
++    __asm__ volatile("dsb sy; .inst " VIOLET_PSCI_INST :: "r"(x0) : "memory");
+     idle_thread();
+     UNREACHABLE();
+ }
+diff -ruN a/src/arch/arm/64/kernel/vspace.c b/src/arch/arm/64/kernel/vspace.c
+--- a/src/arch/arm/64/kernel/vspace.c	2026-12-24 12:12:38.198181391 +0300
++++ b/src/arch/arm/64/kernel/vspace.c	2026-12-24 13:01:52.626303414 +0300
+@@ -22,6 +22,7 @@
+ #include <arch/kernel/vspace.h>
+ #include <linker.h>
+ #include <plat/machine/hardware.h>
++#include <plat/machine/devices_gen.h>
+ #include <armv/context_switch.h>
+ #include <arch/object/iospace.h>
+ #include <arch/object/vcpu.h>
+@@ -73,6 +74,8 @@
+  * ARM ARM DDI 0487B.b (ID092517) says otherwise.
+  */
+ 
++/* VioletOS waffle: also on uniprocessor builds. The loader maps the same RAM inner shareable;
++ * with a non-shareable kernel alias SM8650 returned stale stack lines (return address 0). */
+ #define SMP_SHARE   3
+ 
+ struct lookupPTSlot_ret {
+@@ -220,7 +223,7 @@
+     word_t shareable;
+     if (vm_attributes_get_armPageCacheable(attributes)) {
+         attr_index = NORMAL;
+-        shareable = SMP_TERNARY(SMP_SHARE, 0);
++        shareable = SMP_SHARE;
+     } else {
+         attr_index = DEVICE_nGnRnE;
+         shareable = 0;
+@@ -304,7 +307,7 @@
+                                      /* page_base_address */ paddr,
+                                      /* global (nG) */ 0,
+                                      /* access flag (AF) */ 1,
+-                                     /* shareability (SH) */ SMP_TERNARY(SMP_SHARE, 0),
++                                     /* shareability (SH) */ SMP_SHARE,
+                                      /* AP */ APFromVMRights(VMKernelOnly),
+                                      /* AttrIndx */ NORMAL
+                                  );
+@@ -354,20 +357,30 @@
+     /* map the kernel window using large pages */
+     vaddr = PPTR_BASE;
+     for (paddr = PADDR_BASE; paddr < PADDR_TOP; paddr += BIT(seL4_LargePageBits)) {
+-        armKSGlobalKernelPDs[GET_KPT_INDEX(vaddr, KLVL_FRM_ARM_PT_LVL(1))][GET_KPT_INDEX(vaddr,
+-                                                                                         KLVL_FRM_ARM_PT_LVL(2))] = pte_pte_page_new(
++        /* VioletOS waffle: map only the kernel's RAM. Upstream maps all of physical memory as
++         * cacheable, so speculation may touch device registers and TrustZone memory. */
++        bool_t violet_ram = false;
++        for (word_t r = 0; r < ARRAY_SIZE(avail_p_regs); r++) {
++            if (paddr < avail_p_regs[r].end && paddr + BIT(seL4_LargePageBits) > avail_p_regs[r].start) {
++                violet_ram = true;
++            }
++        }
++        if (violet_ram) {
++            armKSGlobalKernelPDs[GET_KPT_INDEX(vaddr, KLVL_FRM_ARM_PT_LVL(1))][GET_KPT_INDEX(vaddr,
++                                                                                             KLVL_FRM_ARM_PT_LVL(2))] = pte_pte_page_new(
+ #ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+-                                                                                                                        1, // XN
++                                                                                                                            1, // XN
+ #else
+-                                                                                                                        1, // UXN
++                                                                                                                            1, // UXN
+ #endif
+-                                                                                                                        paddr,
+-                                                                                                                        0,                        /* global */
+-                                                                                                                        1,                        /* access flag */
+-                                                                                                                        SMP_TERNARY(SMP_SHARE, 0),        /* Inner-shareable if SMP enabled, otherwise unshared */
+-                                                                                                                        0,                        /* VMKernelOnly */
+-                                                                                                                        NORMAL
+-                                                                                                                    );
++                                                                                                                            paddr,
++                                                                                                                            0,                        /* global */
++                                                                                                                            1,                        /* access flag */
++                                                                                                                            SMP_SHARE,        /* Inner-shareable if SMP enabled, otherwise unshared */
++                                                                                                                            0,                        /* VMKernelOnly */
++                                                                                                                            NORMAL
++                                                                                                                        );
++        }
+         vaddr += BIT(seL4_LargePageBits);
+     }
+ }
+@@ -437,7 +450,7 @@
+                                                               1,                              /* not global */
+ #endif
+                                                               1,                              /* access flag */
+-                                                              SMP_TERNARY(SMP_SHARE, 0),              /* Inner-shareable if SMP enabled, otherwise unshared */
++                                                              SMP_SHARE,              /* Inner-shareable if SMP enabled, otherwise unshared */
+                                                               APFromVMRights(VMReadWrite),
+ #ifdef CONFIG_ARM_HYPERVISOR_SUPPORT
+                                                               S2_NORMAL
+@@ -801,7 +814,7 @@
+ #endif
+ 
+     /* Inner-shareable if SMP enabled, otherwise unshared (ignored for devices) */
+-    word_t shareable = cacheable ? SMP_TERNARY(SMP_SHARE, 0) : 0;
++    word_t shareable = cacheable ? SMP_SHARE : 0;
+ 
+     if (page_size == ARMSmallPage) {
+         return pte_pte_4k_page_new(nonexecutable, paddr, nG, 1 /* access flag */,
+@@ -2110,7 +2123,7 @@
+                              ksUserLogBuffer,
+                              0,                         /* global */
+                              1,                         /* access flag */
+-                             SMP_TERNARY(SMP_SHARE, 0), /* Inner-shareable if SMP enabled, otherwise unshared */
++                             SMP_SHARE, /* Inner-shareable if SMP enabled, otherwise unshared */
+                              0,                         /* VMKernelOnly */
+                              NORMAL_WT);
+ 
+diff -ruN a/src/arch/arm/64/traps.S b/src/arch/arm/64/traps.S
+--- a/src/arch/arm/64/traps.S	2026-12-24 12:12:38.198246944 +0300
++++ b/src/arch/arm/64/traps.S	2026-12-24 12:56:55.422184965 +0300
+@@ -140,6 +140,21 @@
+ END_FUNC(invalid_vector_entry)
+ 
+ BEGIN_FUNC(cur_el_sync)
++    /* Always fatal, so registers may go: keep SP, LR and the frame just popped for halt(). */
++    mov     x19, sp
++    adrp    x20, violet_regs
++    add     x20, x20, :lo12:violet_regs
++    stp     x19, x30, [x20]
++    ldp     x21, x22, [x19, #-32]
++    stp     x21, x22, [x20, #16]
++    sub     x21, x19, #32
++    dc      civac, x21
++    dsb     sy
++    ldp     x21, x22, [x19, #-32]
++    stp     x21, x22, [x20, #32]
++    mrs     x21, ccsidr_el1
++    mrs     x22, clidr_el1
++    stp     x21, x22, [x20, #48]
+     lsp_i   x19
+     /* Read esr and branch to respective labels */
+     mrs     x25, ESR
+diff -ruN a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
+--- a/src/arch/arm/machine/gic_v3.c	2026-12-24 12:12:38.198387556 +0300
++++ b/src/arch/arm/machine/gic_v3.c	2026-12-24 12:38:58.065197278 +0300
+@@ -157,6 +157,16 @@
+ }
+ 
+ 
++/* Gunyah emulates the distributor and cannot decode a store with writeback
++ * (str w0, [x1], #4), which compilers like in loops: always use a plain str. */
++#define GICD_WRITE(reg, value) do { \
++        if (sizeof(reg) == 8) { \
++            asm volatile("str %x0, [%1]" :: "rZ"((uint64_t)(value)), "r"(&(reg)) : "memory"); \
++        } else { \
++            asm volatile("str %w0, [%1]" :: "rZ"((uint32_t)(value)), "r"(&(reg)) : "memory"); \
++        } \
++    } while (0)
++
+ BOOT_CODE static void dist_init(void)
+ {
+     word_t i;
+@@ -175,35 +185,35 @@
+ 
+     /* Assume level-triggered */
+     for (i = SPI_START; i < nr_lines; i += 16) {
+-        gic_dist->icfgrn[(i / 16)] = 0;
++        GICD_WRITE(gic_dist->icfgrn[(i / 16)], 0);
+     }
+ 
+     /* Default priority for global interrupts */
+     priority = (GIC_PRI_IRQ << 24 | GIC_PRI_IRQ << 16 | GIC_PRI_IRQ << 8 |
+                 GIC_PRI_IRQ);
+     for (i = SPI_START; i < nr_lines; i += 4) {
+-        gic_dist->ipriorityrn[(i / 4)] = priority;
++        GICD_WRITE(gic_dist->ipriorityrn[(i / 4)], priority);
+     }
+     /* Disable and clear all global interrupts */
+     for (i = SPI_START; i < nr_lines; i += 32) {
+-        gic_dist->icenablern[(i / 32)] = IRQ_SET_ALL;
+-        gic_dist->icpendrn[(i / 32)] = IRQ_SET_ALL;
++        GICD_WRITE(gic_dist->icenablern[(i / 32)], IRQ_SET_ALL);
++        GICD_WRITE(gic_dist->icpendrn[(i / 32)], IRQ_SET_ALL);
+     }
+ 
+     /* group 1 for non-secure */
+-    if (config_set(CONFIG_PLAT_QEMU_ARM_VIRT)) {
++    if (config_set(CONFIG_PLAT_QEMU_ARM_VIRT) || config_set(CONFIG_PLAT_WAFFLE)) {
+         for (i = SPI_START; i < nr_lines; i += 32) {
+-            gic_dist->igrouprn[(i / 32)] = IRQ_SET_ALL;
++            GICD_WRITE(gic_dist->igrouprn[(i / 32)], IRQ_SET_ALL);
+         }
+     }
+ 
+-    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS;
++    gic_dist->ctlr = GICD_CTLR_ARE_NS | GICD_CTLR_ENABLE_G1NS | BIT(0);
+     gicv3_dist_wait_for_rwp();
+ 
+     /* Route all global IRQs to this CPU */
+     affinity = mpidr_to_gic_affinity();
+     for (i = SPI_START; i < nr_lines; i++) {
+-        gic_dist->iroutern[i - SPI_START] = affinity;
++        GICD_WRITE(gic_dist->iroutern[i - SPI_START], affinity);
+     }
+ 
+ }
+@@ -322,7 +332,7 @@
+      */
+     gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()]->icenabler0 = 0xffff0000;
+     gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()]->isenabler0 = 0x0000ffff;
+-    if (config_set(CONFIG_PLAT_QEMU_ARM_VIRT)) {
++    if (config_set(CONFIG_PLAT_QEMU_ARM_VIRT) || config_set(CONFIG_PLAT_WAFFLE)) {
+         gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()]->igroupr0 = IRQ_SET_ALL;
+     }
+ 
+diff -ruN a/src/drivers/serial/config.cmake b/src/drivers/serial/config.cmake
+--- a/src/drivers/serial/config.cmake	2026-12-24 12:12:38.199053513 +0300
++++ b/src/drivers/serial/config.cmake	2026-12-24 12:12:38.223715408 +0300
+@@ -21,3 +21,4 @@
+                 CFILES "meson-gx-uart.c")
+ register_driver(compatibility_strings "st,stm32h7-uart" PREFIX src/drivers/serial
+                 CFILES "stm32h7-uart.c")
++register_driver(compatibility_strings "violet,fb-console" PREFIX src/drivers/serial CFILES "violet-fb.c")
+diff -ruN a/src/kernel/faulthandler.c b/src/kernel/faulthandler.c
+--- a/src/kernel/faulthandler.c	2026-12-24 12:12:38.199169943 +0300
++++ b/src/kernel/faulthandler.c	2026-12-24 12:12:38.223739232 +0300
+@@ -170,4 +170,6 @@
+ #endif
+ 
+     setThreadState(tptr, ThreadState_Inactive);
++    /* VioletOS waffle: auto-reset on unhandled double fault so bring-up stays hands-free. */
++    halt();
+ }
+diff -ruN a/tools/hardware.yml b/tools/hardware.yml
+--- a/tools/hardware.yml	2026-12-24 12:12:38.200787157 +0300
++++ b/tools/hardware.yml	2026-12-24 12:46:46.733446271 +0300
+@@ -20,7 +20,7 @@
+       # distributor
+       - index: 0
+         kernel: GIC_V2_DISTRIBUTOR_PPTR
+-        kernel_size: 0x1000
++        kernel_size: 0x10000
+       # controller
+       - index: 1
+         kernel: GIC_V2_CONTROLLER_PPTR
+@@ -45,8 +45,8 @@
+       # GICRedistributor
+       - index: 1
+         kernel: GICR_PPTR
+-        # Assume 8 cores max
+-        kernel_size: 0x100000
++        # VioletOS waffle: one core; the console needs the rest of the window
++        kernel_size: 0x40000
+     interrupts:
+       INTERRUPT_VGIC_MAINTENANCE: 0
+   # Broadcom second level IRQ controller (interrupt-controller/brcm,bcm2835-armctrl-ic.txt),
+@@ -160,6 +160,15 @@
+       - index: 0
+         kernel: WDT1_PPTR
+         user: true
++  # OnePlus 12: a strip of the bootloader scanout.
++  - compatible:
++      - violet,fb-console
++    regions:
++      - index: 0
++        kernel: UART_PPTR
++        macro: CONFIG_PRINTING
++        user: true
++        kernel_size: 0x180000
+   # various serial consoles (`grep <compatible> serial/*`)
+   - compatible:
+       - amlogic,meson-gx-uart
