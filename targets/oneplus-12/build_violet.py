@@ -33,6 +33,8 @@ def module(name, path):
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--qemu", action="store_true")
     ap.add_argument("--seconds", type=int, default=60, help="через сколько секунд сам перезагрузится (0: никогда)")
+    ap.add_argument("--touch-seconds", type=int, default=8, help="сколько загрузчик показывает касания до старта")
+    ap.add_argument("--touch-timed", action="store_true", help="только опросить сенсор и сообщить итог временем до перезагрузки")
     ap.add_argument("--skip-apps", action="store_true", help="взять готовый initfs.cpio")
     a = ap.parse_args()
     out = B / ("oneplus-12-violet-qemu" if a.qemu else "oneplus-12-violet"); out.mkdir(parents=True, exist_ok=True)
@@ -68,7 +70,8 @@ def main():
               *cas.c_remap_flags(REPO, out)]
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
-               f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE]
+               f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
+               *([] if a.qemu else ["-DWAFFLE_TOUCH"])]
     run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
 
     from firmware import prepare
@@ -81,7 +84,8 @@ def main():
               REPO / "targets/qemu/fixture.c", loader / "strings.c"):
         shims.append(out / f"component-{s.name}.o")
         run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
-    packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")
+    packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",
+                        touch_backend=None if a.qemu else HERE / "touch.rs")
     (out / "catalog.S").write_text(
         '.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\n'
         'builtin_catalog_end:\n.balign 4\n.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')
@@ -114,7 +118,13 @@ def main():
     parts = (("kernel_elf", k / "kernel.elf"), ("root_bin", out / "root.bin"), ("initfs", initfs))
     (out / "payload.S").write_text('.section .payload,"a"\n' + "".join(
         f'// {hashlib.sha256(p.read_bytes()).hexdigest()}\n.balign 4096\n.globl {n}\n{n}: .incbin "{p}"\n.globl {n}_end\n{n}_end:\n' for n, p in parts))
-    run([*base.CC, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
+    touch = []
+    if not a.qemu:
+        # Загрузчик работает с выключенным MMU: без FP и невыровненных обращений.
+        run([rustc, "--edition=2021", "--target=aarch64-unknown-none", "--crate-type=staticlib", "-Copt-level=2", "-Cpanic=abort",
+             "-Ctarget-feature=+strict-align,-neon,-fp-armv8", "--cfg", "touch_loader", HERE / "probe/touch_loader.rs", "-o", "touch-loader.a"])
+        touch = [f"-DTOUCH_SECONDS={a.touch_seconds}", *(["-DTOUCH_TIMED"] if a.touch_timed else []), "touch-loader.a", "-Wl,--gc-sections"]
+    run([*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
          f"-Wl,-T,{HERE / 'probe/link.ld'}", "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S", "-o", "loader.elf"])
     base.no_fp(out / "loader.elf")
     run(["zig", "objcopy", "-O", "binary", "loader.elf", "Image"])

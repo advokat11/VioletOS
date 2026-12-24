@@ -267,6 +267,9 @@ static void fill_window(void) {
     cache(WIN(0x4a000000ul), WIN(0x50000000ul), 0);
 }
 #endif
+#ifdef TOUCH_SECONDS
+#include "touch.h"
+#endif
 static int overlaps(u64 a, u64 b) { return a < KRAM_PA + KRAM_SIZE && b > KRAM_PA; }
 
 static void start_sel4(u64 fdt, u64 img0, u64 img1) {
@@ -313,6 +316,9 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     if (!window_ok) die("the device tree does not offer the window's RAM");
     puts_("loader: filling the VioletOS window\n");
     fill_window();
+#endif
+#ifdef TOUCH_SECONDS
+    touch_bring_up();
 #endif
     puts_("loader: entering seL4\n");
     enter_kernel(ROOT_PA, root_end, ROOT_PA - ROOT_VA, ROOT_VA, 0, 0, entry, regs);

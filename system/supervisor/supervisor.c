@@ -1096,6 +1096,13 @@ static struct device_page devices[] = {
 #endif
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
     {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
+#ifdef WAFFLE_TOUCH
+    // OnePlus 12: the touch controller's pins, a TLMM page each: MISO, MOSI,
+    // clock, chip select, interrupt (targets/oneplus-12/touch.rs).
+    {TOUCH, 0x0f130000, 0x09010000, 0},   {TOUCH, 0x0f131000, 0x09011000, 0},
+    {TOUCH, 0x0f132000, 0x09012000, 0},   {TOUCH, 0x0f133000, 0x09013000, 0},
+    {TOUCH, 0x0f1a2000, 0x09014000, 0},
+#endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
