@@ -89,7 +89,30 @@ impl Port for Loader {
         for (i, b) in self.dma()[2 * PAGE..2 * PAGE + len].iter_mut().enumerate() { *b = (i * 7) as u8; }
         true
     }
-    fn write(&mut self, _: u32, len: usize) -> bool {
+    fn write(&mut self, addr: u32, len: usize) -> bool {
+        // Bring-up of new hardware is tried from the computer (violet_pcie.py): registers, a word at a time.
+        if addr != 0 {
+            if (addr as usize | len) & 3 != 0 { return false; }
+            // 0xfff00100: address and length of RAM whose cache lines must go (left by the bootloader).
+            if addr == 0xfff0_0100 {
+                let w = |i: usize, d: &[u8]| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as usize;
+                let d = &self.dma()[2 * PAGE..];
+                let (mut a, end) = (w(0, d) & !63, w(0, d) + w(4, d));
+                while a < end {
+                    unsafe { core::arch::asm!("dc civac, {0}", in(reg) a) };
+                    a += 64;
+                }
+                unsafe { core::arch::asm!("dsb sy") };
+                return len == 8;
+            }
+            for i in (0..len).step_by(4) {
+                let b = &self.dma()[2 * PAGE + i..2 * PAGE + i + 4];
+                let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.wr(addr as usize + i, v);
+            }
+            unsafe { core::arch::asm!("dsb sy") };
+            return true;
+        }
         self.dma()[2 * PAGE..2 * PAGE + len].iter().enumerate().all(|(i, b)| *b == (i * 5) as u8)
     }
     fn action(&mut self, what: u16) -> bool {
@@ -98,15 +121,18 @@ impl Port for Loader {
     }
 }
 
-/// Runs the device for up to `seconds`; its report goes to `out`. The result is the action the
+/// Runs the device until the computer has been silent for `seconds`; its report goes to `out`. The result is the action the
 /// computer asked for, or 0.
 #[no_mangle]
 pub extern "C" fn usb_try(seconds: u32, out: &mut [u32; 21]) -> u32 {
     let u = unsafe { &mut *(&raw mut USB) };
     let mut p = Loader;
     if u.start(&mut p) {
-        for ms in 0..seconds * 1000 {
+        let (mut ms, mut left, mut seen) = (0u32, seconds * 1000, u.setups);
+        while left > 0 {
             if ms % 1000 == 0 { unsafe { wdt_pet() }; }
+            (ms, left) = (ms.wrapping_add(1), left - 1);
+            if u.setups != seen { (left, seen) = (seconds * 1000, u.setups); }
             for _ in 0..20 { u.poll(&mut p); p.delay_us(50); }
             if unsafe { ACTION } != 0 { break; }
         }

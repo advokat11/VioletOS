@@ -26,7 +26,7 @@ static void usb_bring_up(void) {
     fb_clear(); cx = 0; cy = MARGIN;
     {
         puts_("USB: waiting for the computer\n");
-        u32 act = usb_try(25, out);
+        u32 act = usb_try(600, out);
         static const char names[][8] = {"stage ", "resets ", "setups ", "events ", "error ", "count "};
         for (u32 i = 0; i < 6; i++) { puts_(names[i]); hex(out[i]); putch(' '); }
         puts_("\n");
