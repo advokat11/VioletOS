@@ -71,7 +71,11 @@ const STALLED_NS: u64 = 5_000_000;
 /// A present never waits longer than this, whatever the beam says.
 pub const MAX_WAIT_NS: u64 = 40_000_000;
 pub const LINES: u32 = 1600;
+#[cfg(not(waffle_panel))]
 const QEMU_PERIOD_NS: u64 = 16_666_667;
+/// OnePlus 12, whose panel no process reads: its period as measured (system/compositor/server.rs).
+#[cfg(waffle_panel)]
+const QEMU_PERIOD_NS: u64 = 8_285_500;
 
 #[derive(Default)]
 pub struct Beam {

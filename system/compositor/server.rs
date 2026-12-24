@@ -77,7 +77,11 @@ pub struct FpState {
 const VOICE_ANIM_MS: u32 = 50;
 const ISLAND_ANIM_MS: u32 = 16;
 /// A panel frame (60 Hz) until the beam says otherwise (Board::scan_line).
+#[cfg(not(waffle_panel))]
 const FRAME_NS: u64 = 16_666_667;
+/// OnePlus 12: the period of the panel's tear pulse as the bootloader leaves it (120.7 Hz).
+#[cfg(waffle_panel)]
+const FRAME_NS: u64 = 8_285_500;
 /// Studio's question coming in (Faceplate os/interactions.js `systemAsk`): the OS's glide, a
 /// critically damped spring of response 0.344 s (its ω, 2π / 0.344), at rest once (1 + ωt)e^(−ωt)
 /// is under 1/2000 of the way (ωt 9.23, 0.505 s); its scrim black at 18 % (`--fp-scrim` in

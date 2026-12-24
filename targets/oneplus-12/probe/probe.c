@@ -100,6 +100,22 @@ static u64 smc(u64 fn, u64 a, u64 b) {
         "x15", "x16", "x17", "memory");
     return x0;
 }
+#if defined(SEL4_LOADER) && defined(FAST_CORE)
+/* seL4 работает на одном ядре. ABL запускает нас на ядре 0 (Cortex-A520), оно медленное:
+ * включаем FAST_CORE (MPIDR) и отдаём seL4 ему, а своё выключаем. MMU и D-кеш здесь
+ * выключены, поэтому args сразу видны второму ядру в памяти. */
+void second_core(void);
+static u64 cpu_on(u64 mpidr, u64 entry, u64 context) {
+    register u64 x0 __asm__("x0") = 0xc4000003;      /* PSCI CPU_ON */
+    register u64 x1 __asm__("x1") = mpidr;
+    register u64 x2 __asm__("x2") = entry;
+    register u64 x3 __asm__("x3") = context;
+    __asm__ volatile("dsb sy\n" SMCCC : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
+        "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+        "x15", "x16", "x17", "memory");
+    return x0;
+}
+#endif
 static u64 now(void) { u64 v; __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v)); return v; }
 static u64 freq(void) { u64 v; __asm__("mrs %0, cntfrq_el0" : "=r"(v)); return v; }
 static void wait_ms(u64 ms) { u64 end = now() + freq() / 1000 * ms; while (now() < end) ; }
@@ -324,6 +340,15 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     touch_bring_up();
 #endif
     puts_("loader: entering seL4\n");
+#ifdef FAST_CORE
+    static u64 args[8];
+    args[0] = ROOT_PA; args[1] = root_end; args[2] = ROOT_PA - ROOT_VA; args[3] = ROOT_VA;
+    args[4] = args[5] = 0; args[6] = (u64)entry; args[7] = (u64)regs;
+    u64 on = cpu_on(FAST_CORE, (u64)second_core, (u64)args);
+    if (on) { kv("cpu_on=", on); die("the fast core did not start"); }
+    smc(0x84000002, 0, 0);          /* PSCI CPU_OFF; если откажет, ядро 0 просто спит */
+    for (;;) __asm__ volatile("wfi");
+#endif
     enter_kernel(ROOT_PA, root_end, ROOT_PA - ROOT_VA, ROOT_VA, 0, 0, entry, regs);
 }
 #endif

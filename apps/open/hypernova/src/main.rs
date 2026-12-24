@@ -1194,7 +1194,7 @@ fn main() {
     let mut last = Instant::now();
 
     loop {
-        let wait = Duration::from_millis(if focused { 16 } else { 250 });
+        let wait = if focused { violet::frame::period() } else { Duration::from_millis(250) };
         loop {
             let ev = if last.elapsed() >= wait {
                 events.try_recv().map_err(|_| mpsc::RecvTimeoutError::Timeout)

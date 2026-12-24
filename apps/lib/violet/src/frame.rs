@@ -13,19 +13,36 @@
 //! a movement ends (no frame for 100 ms), writes one line for it to the log ("NAME: movement
 //! N frames in T ms, gap avg/p95/max, over 20 ms K, woke late avg/p95"), so smoothness is
 //! measured on the handset itself (`fogona-host status`).
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The panel's period: 60 Hz.
+/// The usual panel's period: 60 Hz.
 pub const PERIOD: Duration = Duration::from_micros(16_667);
+/// This panel's period in microseconds, when the system tells a fast one (`set_period`).
+static PERIOD_US: AtomicU32 = AtomicU32::new(16_667);
+
+/// The panel's period: 60 Hz, or that of a panel of 100 Hz and more.
+pub fn period() -> Duration {
+    Duration::from_micros(u64::from(PERIOD_US.load(Relaxed)))
+}
+
+/// The period the system reports (`Screen::vsync_info`). Measured periods near 60 and 90 Hz
+/// leave the grid at 60 Hz, as it was.
+pub fn set_period(us: u32) {
+    if (4_000..=10_000).contains(&us) {
+        PERIOD_US.store(us, Relaxed);
+    }
+}
 /// Presents closer together than this are parts of one frame.
 const SAME_FRAME: Duration = Duration::from_millis(4);
 /// A gap longer than this is a pause, not a slow frame.
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// The period and a frame's parts, in nanoseconds.
-const P: u64 = PERIOD.as_nanos() as u64;
+fn p() -> u64 {
+    period().as_nanos() as u64
+}
 const SAME: u64 = SAME_FRAME.as_nanos() as u64;
 
 static BASE: OnceLock<Instant> = OnceLock::new();
@@ -91,9 +108,9 @@ impl Grid {
         if self.next == 0 {
             return 0;
         }
-        if now > self.next + P {
+        if now > self.next + p() {
             // (a frame that already took its instant takes this place on the grid)
-            self.next = if self.claim != 0 && self.claim + P > now { self.claim.min(now) } else { now };
+            self.next = if self.claim != 0 && self.claim + p() > now { self.claim.min(now) } else { now };
             self.said = self.next;
             return 0;
         }
@@ -104,7 +121,7 @@ impl Grid {
             }
             // (the loop waits: the instant it took for a frame it did not show is let go)
             self.claim = 0;
-            return self.next + P - now;
+            return self.next + p() - now;
         }
         self.claim = 0;
         self.next - now
@@ -114,13 +131,13 @@ impl Grid {
     /// time it is asked for). It is the same for the whole frame (a period at most) until the
     /// frame is shown, or the loop waits instead.
     fn time(&mut self, at: u64) -> (u64, Option<u64>) {
-        if self.claim != 0 && at < self.claim + P && (self.claim >= self.next || at < self.next) {
+        if self.claim != 0 && at < self.claim + p() && (self.claim >= self.next || at < self.next) {
             return (self.claim, None);
         }
-        let on_grid = self.next != 0 && at >= self.next && at <= self.next + P;
+        let on_grid = self.next != 0 && at >= self.next && at <= self.next + p();
         let slot = if on_grid {
             // the slot it woke for; more than half a period late, the one after
-            self.next + (at + P / 2 - self.next) / P * P
+            self.next + (at + p() / 2 - self.next) / p() * p()
         } else {
             // no grid yet, or after a pause: the movement begins now, its grid from here; or
             // before the frame is due: an event between two frames of the grid (a movement it
@@ -154,10 +171,10 @@ impl Grid {
         }
         self.last = at;
         self.next = if self.claim != 0 {
-            self.claim + P
+            self.claim + p()
         } else {
             // (one period after the slot it was due in, or at once when that is long past)
-            (self.next + P).max(at.saturating_sub(P / 2)).min(at + P)
+            (self.next + p()).max(at.saturating_sub(p() / 2)).min(at + p())
         };
         self.claim = 0;
         if last == 0 {
@@ -368,6 +385,7 @@ impl Readout {
 
 #[cfg(test)]
 mod tests {
+    const P: u64 = super::PERIOD.as_nanos() as u64;
     use super::*;
 
     const MS: u64 = 1_000_000;
@@ -769,7 +787,7 @@ impl VsyncPacer {
             next_v
         };
         self.target_vsync_us = free_v;
-        let start_us = free_v.saturating_sub(self.lead_us);
+        let start_us = free_v.saturating_sub(self.lead_us.min(p));
         Duration::from_micros(start_us.saturating_sub(now_us))
     }
 

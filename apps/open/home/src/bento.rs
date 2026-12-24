@@ -1650,7 +1650,7 @@ impl Home {
         }
         // (9 Dec) the agent's key's ring, while it moves; every frame while the key itself moves
         if self.key_stands(state) && !fp::look().settings.is("reduce", "on") {
-            let every = if self.key_motion.moving(violet::frame::time()) { crate::key::FRAME_EVERY } else { crate::key::RING_EVERY };
+            let every = if self.key_motion.moving(violet::frame::time()) { crate::key::frame_every() } else { crate::key::RING_EVERY };
             let ms = every - motion_ms.rem_euclid(every);
             next = Some(next.map_or(ms, |n: f64| n.min(ms)));
         }

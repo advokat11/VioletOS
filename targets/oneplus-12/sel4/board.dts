@@ -24,11 +24,12 @@
         device_type = "memory";
         reg = <0x0 0xaa000000 0x0 0x04000000>;
     };
+    /* seL4 работает на ядре 7 (загрузчик, FAST_CORE): его редистрибьютор 17180000 + 7 * 40000. */
     gic: interrupt-controller@17100000 {
         compatible = "arm,gic-v3";
         #interrupt-cells = <3>;
         interrupt-controller;
-        reg = <0x0 0x17100000 0x0 0x10000>, <0x0 0x17180000 0x0 0x40000>;
+        reg = <0x0 0x17100000 0x0 0x10000>, <0x0 0x17340000 0x0 0x40000>;
     };
     timer: timer {
         compatible = "arm,armv8-timer";

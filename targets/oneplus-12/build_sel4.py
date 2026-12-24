@@ -109,7 +109,7 @@ def main():
         # Хеш в тексте: кеш zig не видит, что изменился файл из .incbin.
         f'// {hashlib.sha256(Path(p).read_bytes()).hexdigest()}\n.balign 4096\n.globl {n}\n{n}: .incbin "{p}"\n.globl {n}_end\n{n}_end:\n'
         for n, p in (("kernel_elf", k / "kernel.elf"), ("root_bin", out / "root.bin"))))
-    run(*CC, *d, "-DSEL4_LOADER", "-DWDT_ENABLE=3", f"-Wl,-T,{HERE / 'probe/link.ld'}", "-Wl,--build-id=none",
+    run(*CC, *d, *([] if a.qemu else ["-DFAST_CORE=0x700ul"]), "-DSEL4_LOADER", "-DWDT_ENABLE=3", f"-Wl,-T,{HERE / 'probe/link.ld'}", "-Wl,--build-id=none",
         HERE / "probe/head.S", HERE / "probe/probe.c", out / "payload.S", "-o", out / "loader.elf")
     no_fp(out / "loader.elf")
     run("zig", "objcopy", "-O", "binary", out / "loader.elf", out / "Image")

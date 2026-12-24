@@ -281,7 +281,7 @@ const PIXELS_A_SECOND: f32 = 60.;
 /// and a frame more, so a report that comes a little late never holds it still for a frame
 /// (perf-5: with no room it stopped and went on whenever a buffer was late).
 fn wave_lag(report: f64) -> f64 {
-    report + violet::frame::PERIOD.as_secs_f64()
+    report + violet::frame::period().as_secs_f64()
 }
 
 /// The waveform that slides under a fixed playhead (`drawWave` in the reference, as written):

@@ -1265,7 +1265,7 @@ fn main() {
                 || !g.particles.is_empty()
                 || g.shake > 0.0
                 || g.flash > 0.0);
-        let timeout = Duration::from_millis(if animating { 16 } else { 250 });
+        let timeout = if animating { violet::frame::due() } else { Duration::from_millis(250) };
 
         let mut got_event = false;
         match events.recv_timeout(timeout) {

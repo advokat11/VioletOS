@@ -60,6 +60,23 @@ fault:
     b       4b
 
 #ifdef SEL4_LOADER
+    .globl second_core
+second_core:                        // сюда PSCI CPU_ON приводит быстрое ядро; x0 = u64[8] для enter_kernel
+    msr     daifset, #0xf
+    mov     x8, x0
+    adrp    x1, _stack_top
+    add     x1, x1, :lo12:_stack_top
+    mov     sp, x1
+    adrp    x1, vectors
+    add     x1, x1, :lo12:vectors
+    msr     vbar_el1, x1
+    isb
+    ldp     x0, x1, [x8]
+    ldp     x2, x3, [x8, #16]
+    ldp     x4, x5, [x8, #32]
+    ldp     x6, x7, [x8, #48]
+    b       enter_kernel
+
     .globl enter_kernel
 enter_kernel:                       // x0..x5 — аргументы seL4, x6 — вход, x7 — MAIR,TCR,TTBR0,TTBR1
     ldp     x9, x10, [x7]

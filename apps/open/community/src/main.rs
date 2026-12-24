@@ -702,7 +702,7 @@ fn main() {
         let event = if moving {
             // one frame a period of the panel: the shared rhythm, and never sooner than a period
             // after this frame began (where nothing paces the frames, as on the Mac host)
-            let wait = violet::frame::due().max(violet::frame::PERIOD.saturating_sub(began.elapsed()));
+            let wait = violet::frame::due().max(violet::frame::period().saturating_sub(began.elapsed()));
             match events.recv_timeout(wait) {
                 Ok(e) => e,
                 Err(RecvTimeoutError::Timeout) => continue,

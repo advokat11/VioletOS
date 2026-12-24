@@ -5,6 +5,7 @@
     violet_usb.py status | report | apps | home | reboot
     violet_usb.py log [-f]                журнал системы (-f: следить)
     violet_usb.py shot ФАЙЛ.png           снимок экрана 720x1600
+    violet_usb.py fps [СЕКУНД]            сколько кадров в секунду показывает программа
     violet_usb.py launch ИМЯ              открыть программу
     violet_usb.py push ИМЯ ФАЙЛ           поставить программу (bundle VBDL1 или ELF для /apps)
     violet_usb.py put ПУТЬ ФАЙЛ           записать файл в /data
@@ -177,6 +178,16 @@ def log(p, follow):
         time.sleep(0.2)
 
 
+def fps(p, seconds):
+    """Кадры программ в секунду по счётчику Open Runtime и его часам."""
+    def sample():
+        while True:
+            b = p.read(STATE + 0x80, 0x20); again = p.read(STATE + 0x80, 4)
+            if b[:4] == again and not b[0] & 1: return struct.unpack_from("<I", b, 0x14)[0], struct.unpack_from("<Q", b, 0x18)[0]
+    n0, t0 = sample(); time.sleep(seconds); n1, t1 = sample()
+    print(f"{((n1 - n0) & 0xFFFFFFFF) * 1e9 / max(1, t1 - t0):.1f} кадров/с")
+
+
 def shot(p, path):
     from PIL import Image
     Image.frombytes("RGBA", (W, H), p.read(SCREEN, W * H * 4), "raw", "BGRA").convert("RGB").save(path)
@@ -188,6 +199,24 @@ def push(p, name, path):
     ok = push_memory(Window(p, INSTALL), name, Path(path).read_bytes(), first_timeout=30)
     print("готово" if ok else "отказ (см. log)")
     if not ok: sys.exit(1)
+
+
+def panel():
+    """Из пробного загрузчика: частота панели и состояние дисплейного блока, только чтение."""
+    p = Phone(60)
+    for pin in (86, 85):
+        n, low, high, up, cfg = struct.unpack("<5I", p.control(0xC0, 1, 0xFFF00000 | pin, 20, 3000))
+        print(f"pin {pin}: {n} импульсов/с, период {low / 19200:.3f}..{high / 19200:.3f} мс, импульс {up / 19.2:.0f} мкс, cfg {cfg:#x}")
+    r = lambda a: struct.unpack("<I", p.read(a, 4))[0]
+    intf = 0x0AE36000
+    for name, off in (("TEAR vsync_sel", 0x280), ("check_en", 0x284), ("config_vsync", 0x288), ("height", 0x28C), ("wrcount", 0x290), ("init", 0x294),
+                      ("int_count", 0x298), ("thresh", 0x29C), ("start_pos", 0x2A0), ("rd_ptr_irq", 0x2A4), ("autorefresh", 0x2B4), ("frame_count", 0xAC), ("intf_status", 0x26C)):
+        print(f"{name} {r(intf + off):#x}", end="; ")
+    a, t = r(intf + 0x298) >> 16, time.time(); time.sleep(1); b, dt = r(intf + 0x298) >> 16, time.time() - t
+    print(f"\nint_count: {((b - a) & 0xFFFF) / dt:.1f} в секунду")
+    print("DSI0:", " ".join(f"{v:x}" for v in struct.unpack("<24I", p.read(0x0AE94000, 96))))
+    print("DSI0 +0x80:", " ".join(f"{v:x}" for v in struct.unpack("<16I", p.read(0x0AE94080, 64))))
+    p.action(9)
 
 
 def trial():
@@ -207,8 +236,9 @@ def trial():
 def main():
     args = sys.argv[1:] or ["help"]
     if args[0] == "trial": return trial()
+    if args[0] == "panel": return panel()
     ram = os.environ.get("VIOLET_QEMU_RAM")
-    known = {"status": 0, "report": 0, "apps": 0, "home": 0, "reboot": 0, "log": 0, "shot": 1, "launch": 1, "push": 2, "put": 2, "tap": 2, "swipe": 4, "text": 1}
+    known = {"status": 0, "report": 0, "apps": 0, "home": 0, "reboot": 0, "log": 0, "shot": 1, "fps": 0, "launch": 1, "push": 2, "put": 2, "tap": 2, "swipe": 4, "text": 1}
     if args[0] not in known or len(args) - 1 < known[args[0]]: sys.exit(__doc__)
     p = Qemu(ram) if ram else Phone(5)
     what, rest = args[0], args[1:]
@@ -219,6 +249,7 @@ def main():
     elif what == "launch": say(command(p, 5, rest[0].encode()))
     elif what == "text": say(command(p, 3, rest[0].encode()))
     elif what == "log": log(p, "-f" in rest)
+    elif what == "fps": fps(p, float(rest[0]) if rest else 3)
     elif what == "shot": shot(p, rest[0])
     elif what == "push": push(p, ("bundle/" if Path(rest[1]).read_bytes()[:5] == b"VBDL1" else "") + rest[0], rest[1])
     elif what == "put": push(p, "data/" + rest[0], rest[1])

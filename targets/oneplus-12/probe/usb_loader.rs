@@ -11,6 +11,30 @@ extern "C" {
     fn delay_ms(ms: u32);
     fn wdt_pet();
 }
+/// A second of a TLMM pin: rising edges, the shortest and longest time between them, the first
+/// high time (in 1/19.2 us) and the pin's configuration.
+fn pin_edges(pin: usize) -> [u32; 5] {
+    let now = || {
+        let v: u64;
+        unsafe { core::arch::asm!("isb", "mrs {0}, cntvct_el0", out(reg) v) };
+        v
+    };
+    let reg = |off: usize| unsafe { ((0x0f10_0000 + pin * 0x1000 + off) as *const u32).read_volatile() };
+    let (start, mut was, mut last) = (now(), reg(4) & 1, 0);
+    let mut r = [0, u32::MAX, 0, 0, reg(0)];
+    loop {
+        let (t, v) = (now(), reg(4) & 1);
+        if t - start > 19_200_000 { return r; }
+        if v > was {
+            r[0] += 1;
+            if last != 0 { (r[1], r[2]) = (r[1].min((t - last) as u32), r[2].max((t - last) as u32)); }
+            last = t;
+        } else if v < was && r[3] == 0 && last != 0 {
+            r[3] = (t - last) as u32;
+        }
+        was = v;
+    }
+}
 struct Loader;
 impl Port for Loader {
     fn rd(&self, a: usize) -> u32 {
@@ -47,8 +71,21 @@ impl Port for Loader {
         let end = now() + u64::from(us) * 20;
         while now() < end {}
     }
-    fn read(&mut self, _: u32, len: usize) -> bool {
-        // Nothing to show yet: a pattern proves the path.
+    fn read(&mut self, addr: u32, len: usize) -> bool {
+        // Address 0: a pattern that proves the path. 0xfff000NN: a second of pin NN. Else registers.
+        if addr >> 8 == 0xff_f000 {
+            let edges = pin_edges(addr as usize & 0xff);
+            for (o, v) in self.dma()[2 * PAGE..2 * PAGE + len].chunks_exact_mut(4).zip(edges) { o.copy_from_slice(&v.to_le_bytes()); }
+            return len <= 20;
+        }
+        if addr != 0 {
+            if (addr as usize | len) & 3 != 0 { return false; }
+            for i in (0..len).step_by(4) {
+                let v = self.rd(addr as usize + i);
+                self.dma()[2 * PAGE + i..2 * PAGE + i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            return true;
+        }
         for (i, b) in self.dma()[2 * PAGE..2 * PAGE + len].iter_mut().enumerate() { *b = (i * 7) as u8; }
         true
     }

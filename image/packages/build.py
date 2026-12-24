@@ -481,7 +481,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
             *(["--cfg", "motion_slow"] if name == "open" and env_snapshot.get("VIOLET_MOTION_SLOW") == "1" else []),
             # OnePlus 12 (targets/oneplus-12): the QEMU system, its frame scaled to the phone's panel.
-            *(["--cfg", "waffle_panel"] if target == "qemu" and name == "display" and env_snapshot.get("VIOLET_WAFFLE") == "1" else []),
+            *(["--cfg", "waffle_panel"] if target == "qemu" and name in ("display", "open") and env_snapshot.get("VIOLET_WAFFLE") == "1" else []),
             *(["--cfg", "usb_mailbox"] if waffle_usb == "mailbox" and name == "usb-diagnostics" else []),
             *(["--cfg", "qemu_board"] if target=="qemu" and name in ("open", "display") else []),
             *(["--cfg", "qemu_vaud"] if target == "qemu" and arch == "aarch64" and name == "audio" else []),

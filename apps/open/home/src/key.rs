@@ -48,7 +48,9 @@ pub const DONE_FOR: Duration = Duration::from_secs(building::STEP_SECONDS as u64
 /// The ring's frames: as the other rings in keys are drawn (missions, My Violet).
 pub const RING_EVERY: f64 = 33.0;
 /// While the key itself moves (its width, its words, its pulse): every frame of the screen.
-pub const FRAME_EVERY: f64 = 1000.0 / 60.0;
+pub fn frame_every() -> f64 {
+    violet::frame::period().as_secs_f64() * 1000.0
+}
 pub const SCREEN_W: f32 = SCREEN.0;
 
 const SCREEN: (f32, f32) = (fp::tokens::device::HANDSET.width, fp::tokens::device::HANDSET.height);

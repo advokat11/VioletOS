@@ -74,7 +74,10 @@ impl Screen {
             return Err(std::io::Error::last_os_error());
         }
         crate::frame::start_mark("screen");
-        Ok(Screen { file, pix: map as *mut u32, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None })
+        let mut screen = Screen { file, pix: map as *mut u32, pacer: crate::frame::VsyncPacer::new(), vsync_supported: None };
+        // (the first frames are on the panel's grid already)
+        screen.vsync_info();
+        Ok(screen)
     }
 
     /// A canvas that draws straight into the screen surface, so `show` has
@@ -134,6 +137,7 @@ impl Screen {
             return None;
         }
         self.vsync_supported = Some(true);
+        crate::frame::set_period(info[1]);
         let timestamp_us = u64::from(info[2]) | (u64::from(info[3]) << 32);
         if info[1] == 0 || timestamp_us == 0 {
             return None;

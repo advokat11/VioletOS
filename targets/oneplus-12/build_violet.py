@@ -153,7 +153,7 @@ def main():
     script = (HERE / "probe/link.ld").read_text()
     if script.count(". = 0;") != 1: sys.exit("link.ld: нет начального адреса")
     (out / "moved.ld").write_text(script.replace(". = 0;", f". = {MOVED:#x};"))
-    link = [*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
+    link = [*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", f"-DFAST_CORE={0x1 if a.qemu else 0x700:#x}ul", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
             "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S"]
     run([*link, f"-Wl,-T,{HERE / 'probe/link.ld'}", "-o", "loader.elf"])
     run([*link, f"-Wl,-T,{out / 'moved.ld'}", "-o", "moved.elf"])
