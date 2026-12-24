@@ -122,6 +122,17 @@ static int starts(const char *a, const char *b) {
     return 1;
 }
 
+#ifdef VIOLET
+/* 1: окно целиком внутри одной области памяти и ни один резерв с адресом его не задевает. */
+static int window_ok;
+static void check_window(int reserved, u64 a, u64 n) {
+    static int hit;
+    u64 lo = 0x40000000ul + WAFFLE_SHIFT, hi = lo + 0x40000000ul;
+    if (reserved && a < hi && a + n > lo) hit = 1;
+    if (!reserved && a <= lo && a + n >= hi) window_ok = 1;
+    if (hit) window_ok = 0;
+}
+#endif
 /* Печатает память, резервы и initrd: по ним раскладывается образ seL4. */
 static void dump_fdt(u64 pa) {
     const u8 *f = (const u8 *)pa;
@@ -147,6 +158,10 @@ static void dump_fdt(u64 pa) {
         } else if (t == 3) {
             u32 n = be32(p); const char *name = str + be32(p + 4); p += 8;
             if ((in_memory || (in_reserved && depth == 3)) && same(name, "reg")) {
+#ifdef VIOLET
+                for (u32 i = 0; i + 16 <= n; i += 16)
+                    check_window(in_reserved, (u64)be32(p + i) << 32 | be32(p + i + 4), (u64)be32(p + i + 8) << 32 | be32(p + i + 12));
+#endif
                 puts_(node); putch(':');
                 for (u32 i = 0; i + 16 <= n; i += 16) {
                     putch(' '); hex((u64)be32(p + i) << 32 | be32(p + i + 4));
@@ -190,7 +205,11 @@ void probe_fault(u64 esr, u64 elr, u64 far) {
 #endif
 #define KRAM_SIZE 0x04000000ul
 #define ROOT_PA   (KRAM_PA + 0x400000ul)
+#ifdef VIOLET
+#define ROOT_VA   0x100000ul        /* супервизор VioletOS, окно 3 МиБ */
+#else
 #define ROOT_VA   0x400000ul        /* root.ld */
+#endif
 #define MAIR      0x0000bbff440c0400ul
 
 extern const u8 kernel_elf[], kernel_elf_end[], root_bin[], root_bin_end[];
@@ -223,6 +242,31 @@ static void zero(u64 dst, u64 n) {
     for (; n >= 8; n -= 8, dst += 8) *(volatile u64 *)dst = 0;
     for (; n; n--) *(volatile u8 *)dst++ = 0;
 }
+#ifdef VIOLET
+/* Раскладка памяти QEMU в свободной RAM телефона, сдвинутая на WAFFLE_SHIFT (waffle.h). */
+extern const u8 initfs[], initfs_end[];
+#define WIN(pa) ((pa) + WAFFLE_SHIFT)
+static void fill_window(void) {
+    static const u64 zeros[][2] = {{0x48000000, 0x4a000000}, {0x58000000, 0x59001000}, {0x79450000, 0x79a00000}};
+    for (u32 i = 0; i < sizeof zeros / sizeof *zeros; i++) {
+        cache(WIN(zeros[i][0]), WIN(zeros[i][1]), 1);
+        zero(WIN(zeros[i][0]), zeros[i][1] - zeros[i][0]);
+    }
+    u64 n = (u64)(initfs_end - initfs);
+    if (n > 0x06000000) die("initfs too big");
+    cache(WIN(0x4a000000ul), WIN(0x50000000ul), 1);
+    copy(WIN(0x4a000000ul), initfs, n);
+    zero(WIN(0x4a000000ul) + n, 0x1000);
+    /* Что обычно сообщает tools/run.py: сеть есть, заряд 85 %. */
+    *(volatile u32 *)WIN(0x49001000ul) = 1;
+    *(volatile u32 *)WIN(0x49002000ul) = 85;
+    /* Два PL011, у которых нет входящих символов (FR: TXFE | RXFE). */
+    *(volatile u32 *)WIN(0x48000018ul) = 0x90;
+    *(volatile u32 *)WIN(0x48010018ul) = 0x90;
+    for (u32 i = 0; i < sizeof zeros / sizeof *zeros; i++) cache(WIN(zeros[i][0]), WIN(zeros[i][1]), 0);
+    cache(WIN(0x4a000000ul), WIN(0x50000000ul), 0);
+}
+#endif
 static int overlaps(u64 a, u64 b) { return a < KRAM_PA + KRAM_SIZE && b > KRAM_PA; }
 
 static void start_sel4(u64 fdt, u64 img0, u64 img1) {
@@ -265,6 +309,11 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
               3ul << 28 | 2ul << 30 | ips << 32 | ((mmfr0 >> 4 & 15) == 2 ? 1ul << 36 : 0);
     static u64 regs[4];
     regs[0] = MAIR; regs[1] = tcr; regs[2] = (u64)lo0; regs[3] = (u64)hi0;
+#ifdef VIOLET
+    if (!window_ok) die("the device tree does not offer the window's RAM");
+    puts_("loader: filling the VioletOS window\n");
+    fill_window();
+#endif
     puts_("loader: entering seL4\n");
     enter_kernel(ROOT_PA, root_end, ROOT_PA - ROOT_VA, ROOT_VA, 0, 0, entry, regs);
 }

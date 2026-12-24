@@ -78,6 +78,12 @@ static unsigned frame_size(unsigned bits,seL4_Word addresses) {
         if(vm_frame_bits[i]<=bits && !(addresses&(((seL4_Word)1<<vm_frame_bits[i])-1))) return i;
     stop(); return 0;
 }
+#ifdef VIOLET_WAFFLE
+// OnePlus 12: QEMU's memory map in free RAM (targets/oneplus-12/waffle.h).
+#include "waffle.h"
+#else
+#define board_pa(pa) ((seL4_Word)(pa))
+#endif
 // Skip device untyped memory up to `pa`: plain untypeds of the largest size
 // the cursor's alignment and the gap allow (targets/qemu64/bootstrap.rs
 // `filler`), so a gap of any size costs a few capabilities, never a frame per page.
@@ -108,6 +114,7 @@ static unsigned device_index(seL4_Word pa,unsigned bits) {
 // sit in consecutive slots (window_first), then each mapped.
 static void *map_device_rights(seL4_Word pa,seL4_Word va,unsigned bits,seL4_CapRights_t rights) {
     seL4_Word size=(seL4_Word)1<<bits;
+    pa=board_pa(pa);
     if((pa|va)&(size-1)) stop();
     unsigned i=device_index(pa,bits), k=frame_size(bits,pa|va), piece=vm_frame_bits[k];
     unsigned count=1u<<(bits-piece);
@@ -133,6 +140,7 @@ static void *map_device_rights(seL4_Word pa,seL4_Word va,unsigned bits,seL4_CapR
     return (void *)va;
 }
 seL4_CPtr device_untyped(seL4_Word pa,unsigned bits) {
+    pa=board_pa(pa);
     if(pa&(((seL4_Word)1<<bits)-1)) stop();
     unsigned i=device_index(pa,bits);
     skip_to(i,pa);

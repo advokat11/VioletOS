@@ -506,6 +506,10 @@ fn ovl(reg: usize) -> u32 {
     }
 }
 
+#[cfg(waffle_panel)]
+#[path = "../../targets/oneplus-12/panel.rs"]
+mod waffle_panel;
+
 #[cfg(frame_doorbell)]
 impl Board {
     /// Arm the frame doorbell if the host asked for it this boot: the word
@@ -1236,6 +1240,8 @@ impl Hardware for Board {
         ok
     }
     fn clean(&mut self, y0: u32, y1: u32) {
+        #[cfg(waffle_panel)]
+        waffle_panel::present(SCANOUT, y0, y1.min(scene::H));
         // Moto G Play 2024, scanout cached: the rows to memory, where the
         // display engine reads them, and out of this cache (the GPU writes
         // the same memory behind it: scanout_cache.rs). (The tail words, the

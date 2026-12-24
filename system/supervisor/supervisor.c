@@ -2992,6 +2992,11 @@ static void wire(void) {
   device_attrs = seL4_ARM_PageCacheable;
   for (unsigned off = first; off < 720 * 1600 * 4; off += 65536)
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
+#ifdef VIOLET_WAFFLE
+  // The bootloader's 1440x3168 scanout, where Display scales its 720x1600 rows.
+  for (unsigned off = 0; off < WAFFLE_PANEL_BYTES; off += 1u << 20)
+    device(DISPLAY, WAFFLE_PANEL + off, 0x20000000 + off, 20);
+#endif
   device_attrs = 0;
 #endif
   timekeeper_attach_all();

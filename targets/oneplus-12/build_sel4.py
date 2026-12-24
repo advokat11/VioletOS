@@ -15,7 +15,7 @@ CC = [HERE / "bin/clang", "-O2", "-ffreestanding", "-nostdlib", "-static", "-fno
       "-mstrict-align", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
 
 
-def kernel(out, qemu, seconds):
+def kernel(out, qemu, seconds, edit_dts=lambda text: text):
     src = out / "upstream"
     patches = [REPO / "kernel/sel4/aarch64/linux-svc.patch", REPO / "kernel/sel4/aarch64/ellis-timer.patch",
                HERE / "sel4/kernel.patch"]
@@ -35,7 +35,7 @@ def kernel(out, qemu, seconds):
     def put(rel, data):
         p = src / rel; p.parent.mkdir(parents=True, exist_ok=True)
         if not p.exists() or p.read_bytes() != data: p.write_bytes(data)
-    put("src/plat/waffle/board.dts", (HERE / f"sel4/board{'-qemu' if qemu else ''}.dts").read_bytes())
+    put("src/plat/waffle/board.dts", edit_dts((HERE / f"sel4/board{'-qemu' if qemu else ''}.dts").read_text()).encode())
     put("src/plat/waffle/config.cmake", (HERE / "sel4/config.cmake").read_bytes()
         .replace(b"${WAFFLE_TIMER_HZ}", b"62500000" if qemu else b"19200000"))
     put("src/drivers/serial/violet-fb.c", (HERE / "sel4/violet-fb.c").read_bytes())
@@ -119,4 +119,5 @@ def main():
     print(out / "boot.img", len(data), "root", (out / "root.bin").stat().st_size)
 
 
-main()
+if __name__ == "__main__":
+    main()

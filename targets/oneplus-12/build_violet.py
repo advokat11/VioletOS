@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Собирает VioletOS (супервизор, службы, приложения) в boot.img для OnePlus 12.
+
+    . build/toolchain/env.sh; python3 targets/oneplus-12/build_violet.py [--qemu] [--seconds N]
+
+Это система цели qemu64 (targets/qemu64/stack.py) на ядре waffle. Память QEMU virt,
+1 ГиБ с 0x40000000, лежит в свободной RAM телефона (waffle.h), диска, сети, звука и
+касаний нет, кадр Display растягивается на панель (panel.rs). Проверенной загрузки
+(verify.c) здесь нет: образ запускается только через fastboot boot.
+"""
+import argparse, hashlib, importlib.util, os, re, struct, subprocess, sys
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+B = REPO / "build/sel4"
+os.environ["VIOLET_ARCH"] = "aarch64"
+os.environ["VIOLET_WAFFLE"] = "1"
+os.environ["VIOLET_CORES"] = "1"
+for d in ("targets/board", "image/packages", "tools", "targets/qemu64", "services/touch", "services/radio"):
+    sys.path.insert(0, str(REPO / d))
+sys.path.insert(0, str(HERE))
+import build_sel4 as base
+from build_probe import pack_boot_v4
+ROOT_BYTES = 0x300000
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("--qemu", action="store_true")
+    ap.add_argument("--seconds", type=int, default=60, help="через сколько секунд сам перезагрузится (0: никогда)")
+    ap.add_argument("--skip-apps", action="store_true", help="взять готовый initfs.cpio")
+    a = ap.parse_args()
+    out = B / ("oneplus-12-violet-qemu" if a.qemu else "oneplus-12-violet"); out.mkdir(parents=True, exist_ok=True)
+    shift, panel, kram = (0x40000000, 0x50000000, 0x6a000000) if a.qemu else (0x880000000, 0xd5100000, 0xaa000000)
+    initfs = B / "oneplus-12-violet-initfs.cpio"
+    apps = None
+    if not (a.skip_apps and initfs.is_file()):
+        apps = subprocess.Popen([sys.executable, REPO / "tools/build_initfs.py", initfs, "--arch", "aarch64"], cwd=REPO)
+
+    # Как qemu64-memory.dts; образ ядра и супервизор остаются в проверенном месте.
+    ram = [(kram, 0x01000000)] + [(pa + shift, n) for pa, n in ((0x41300000, 0xd00000), (0x42700000, 0x1500000), (0x70000000, 0x8000000))]
+    cells = "\n               ".join(f"0x{pa >> 32:x} 0x{pa & 0xffffffff:08x} 0x0 0x{n:08x}" for pa, n in ram)
+
+    def dts(text):
+        text, n = re.subn(r"(memory@\w+ \{\s*device_type = \"memory\";\s*reg = )<[^>]*>", rf"\1<{cells}>", text)
+        assert n == 1
+        return text
+    src, k = base.kernel(out, a.qemu, a.seconds, dts)
+    base.no_fp(k / "kernel.elf")
+
+    import violet_arch, violet_build_cas as cas, violet_toolchain as tc
+    violet_arch.require_components()
+    qemu64 = module("qemu64_image_build", REPO / "targets/qemu64/build.py")
+    stack = module("qemu64_stack_build", REPO / "targets/qemu64/stack.py")
+    packages = module("violet_package_build", REPO / "image/packages/build.py")
+    board = qemu64.boards.load("qemu64")
+    cc = tc.find_llvm_bin("clang", repo=REPO)
+    ld, objcopy, nm = (qemu64._llvm_sibling(cc, n) for n in ("ld.lld", "llvm-objcopy", "llvm-nm"))
+    _, incs = qemu64.kernel_tools(k)
+    rustc = stack.find_rustc("aarch64-unknown-none")
+    common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+              "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic", "-ffunction-sections", "-fdata-sections",
+              *cas.c_remap_flags(REPO, out)]
+    pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
+    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
+               f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE]
+    run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
+
+    from firmware import prepare
+    prepare(out, "qemu", None)
+    os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
+    os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
+    cflags = [*common, *incs, *defines, "-I", out, "-I", pinc, "-std=gnu11"]
+    shims = []
+    for s in (REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c", REPO / "platform/sel4/board/watchdog.c",
+              REPO / "targets/qemu/fixture.c", loader / "strings.c"):
+        shims.append(out / f"component-{s.name}.o")
+        run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
+    packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")
+    (out / "catalog.S").write_text(
+        '.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\n'
+        'builtin_catalog_end:\n.balign 4\n.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')
+    run([*common, "-c", "catalog.S", "-o", "catalog.o"])
+    from sign import config as signing_config, write_keys, summary
+    signer = signing_config(REPO, "qemu")
+    os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
+    from build_tls import build as build_crypto
+    bearssl = B / "bearssl-0.6"
+    crypto = build_crypto(REPO, out, common)[1]
+    rust = stack.rust_flags(rustc, board, out)
+    run([*common, "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c", REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
+    run([*rust, "--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
+    run([*rust, "--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
+    run([*common, f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader / "root64.S", "-o", "supervisor-entry.o"])
+    for s in (loader / "strings.c", REPO / "system/supervisor/supervisor.c"):
+        run([*cflags, "-c", s, "-o", s.stem + ".o"])
+    (out / "root.ld").write_text("ENTRY(_start)\nSECTIONS { . = 0x100000; .image : { KEEP(*(.entry)) *(.text*) *(.rodata*) . = ALIGN(4096); "
+                                 "writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }\n")
+    run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o", "volume.a",
+         "catalog.o", "package-verify.o", "verify-crypto.o", crypto, "-o", "root.elf"])
+    run([objcopy, "-O", "binary", "root.elf", "root.bin"])
+    root = (out / "root.bin").read_bytes()
+    if len(root) > ROOT_BYTES - 8192: sys.exit("супервизору не хватает места под стек")
+    if qemu64.symbols(nm, out / "root.elf")["_start"] != 0x100000: sys.exit("вход супервизора не в начале окна")
+    (out / "root.bin").write_bytes(root.ljust(ROOT_BYTES, b"\0"))
+    print(summary(signer))
+    if apps and apps.wait(): sys.exit("build_initfs.py failed")
+
+    parts = (("kernel_elf", k / "kernel.elf"), ("root_bin", out / "root.bin"), ("initfs", initfs))
+    (out / "payload.S").write_text('.section .payload,"a"\n' + "".join(
+        f'// {hashlib.sha256(p.read_bytes()).hexdigest()}\n.balign 4096\n.globl {n}\n{n}: .incbin "{p}"\n.globl {n}_end\n{n}_end:\n' for n, p in parts))
+    run([*base.CC, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
+         f"-Wl,-T,{HERE / 'probe/link.ld'}", "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S", "-o", "loader.elf"])
+    base.no_fp(out / "loader.elf")
+    run(["zig", "objcopy", "-O", "binary", "loader.elf", "Image"])
+    data = (out / "Image").read_bytes(); size = struct.unpack_from("<Q", data, 16)[0]
+    for _, p in parts:
+        if p.read_bytes() not in data: sys.exit(f"stale {p.name} in Image")
+    data += bytes(size - len(data)); (out / "Image").write_bytes(data)
+    if 0xa8010000 + len(data) > 0xaa000000: sys.exit("образ доходит до RAM ядра")
+    (out / "boot.img").write_bytes(pack_boot_v4(data))
+    print(out / "boot.img", len(data), "supervisor", len(root), "initfs", initfs.stat().st_size)
+
+
+main()
