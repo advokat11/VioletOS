@@ -110,7 +110,7 @@ OUT, UP, MA16 = 1 << 9, 3, 7 << 6
 def chip_on(b):
     """Питание WCN7850. PERST прижат с самого начала."""
     db = b.resources()
-    pin(b, PERST, OUT); pin(b, WLAN_EN, OUT); pin(b, BT_EN, OUT)
+    pin(b, PERST, OUT); pin(b, WLAN_EN, OUT); pin(b, BT_EN, OUT); time.sleep(0.05)
     pin(b, CLKREQ, 1 << 2 | UP); pin(b, WAKE, UP)
     for n, mv in RAILS.items():
         a = db[n][0]
@@ -183,7 +183,7 @@ def smmu(b):
     b.p.write(l1 + 8 * (RAM >> 30), struct.pack("<Q", l2 | 3))
     block = lambda a: a | 1 << 10 | 3 << 8 | 1 << 6 | 1             # AF, SH, чтение и запись, блок 2 МиБ
     b.p.write(l2 + 8 * (RAM >> 21 & 511), b"".join(struct.pack("<Q", block(RAM + (i << 21))) for i in range(16)))
-    if b.rd(S + 0x800 + 4 * SMR) >> 31 or b.rd(S + 0x1000 + 4 * CB): raise SystemExit("SMMU: контекст занят")
+    if b.rd(S + 0x800 + 4 * SMR) not in (0, 0x80011400): raise SystemExit("SMMU: контекст занят")
     cb = S + 0x80000 + 0x1000 * CB
     b.wr(cb, 0); b.wr(S + 0x1800 + 4 * CB, 1); b.wr(S + 0x1000 + 4 * CB, 0x1F000)
     for o, v in ((0x10, 7 << 15 | 2), (0x30, 1 << 23 | 3 << 12 | 32), (0x20, l1), (0x24, 0), (0x28, 0), (0x2C, 0), (0x38, 0x44), (0x3C, 0), (0x58, 0xFFFFFFFF)): b.wr(cb + o, v)
@@ -253,6 +253,21 @@ class Mhi:
         print("  прошивка принята;", self.state())
         print("  среда:", self.wait_ee(("AMSS", "WFW"), 10), self.state())
         self.events()
+
+    def crash_prepare(self, size=0x780000):
+        """Память, куда упавшая прошивка сложит свой дамп (RDDM): место уже ненужного образа."""
+        parts = [(self.FW + o, min(0x80000, size - o)) for o in range(0, size, 0x80000)]
+        self.b.p.write(self.VEC, b"".join(struct.pack("<QQ", *x) for x in parts))
+        for o, v in ((0x64, 0), (0x60, self.VEC), (0x68, 16 * len(parts)), (0x70, 0x3456789)): self.b.wr(self.bhie + o, v)
+        self.dump = size
+
+    def crash(self, path):
+        """Дамп упавшей прошивки в файл; True, если чип его отдал."""
+        end = time.time() + 5
+        while not (s := self.b.rd(self.bhie + 0x78)) >> 30:
+            if time.time() > end: break
+        if s >> 30 != 2: print(f"  дампа нет: {s:#x}"); return False
+        path.write_bytes(self.b.p.read(self.FW, self.dump)); return True
 
     def events(self):
         for base in (self.EV0, self.EV1):
