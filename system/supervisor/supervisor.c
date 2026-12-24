@@ -465,7 +465,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
   allowed_id |= p->id == SENTINEL || p->id == PROCMGR || (VM_AARCH64 && (p->id == NET || p->id == BT || p->id == FILES || p->id == FINGERPRINT || p->id == GPU));
-#ifdef VIOLET_MOTO
+#if defined(VIOLET_MOTO) || defined(WAFFLE_USB)
   allowed_id |= p->id == USB_DIAG;
 #endif
   if (p->magic != 0x324b5056 ||
@@ -569,6 +569,9 @@ static bool parse(const struct archive *a, unsigned limit) {
 #ifdef VIOLET_MOTO
   // Older installed catalogs inherit Diagnostics from the factory catalog.
   if (found[USB_DIAG]) procs[USB_DIAG].package = found[USB_DIAG];
+#endif
+#ifdef WAFFLE_USB
+  procs[USB_DIAG].package = found[USB_DIAG];
 #endif
   procs[AUDIO].package = found[AUDIO];
   procs[OPEN_RT].package = found[OPEN_RT];
@@ -1096,6 +1099,11 @@ static struct device_page devices[] = {
 #endif
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
     {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
+#if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
+    // OnePlus 12, developer builds: USB's clocks and controller (targets/oneplus-12/usb.rs).
+    {USB_DIAG, 0x00139000, 0x0a639000, 0},
+    {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
+#endif
 #ifdef WAFFLE_TOUCH
     // OnePlus 12: the touch controller's pins, a TLMM page each: MISO, MOSI,
     // clock, chip select, interrupt (targets/oneplus-12/touch.rs).
@@ -1150,6 +1158,10 @@ static struct device_page devices[] = {
     {AUDIO, 0x491a4000, 0x09104000, 0},
     {AUDIO, 0x491b0000, 0x09110000, 0, 16},
     {AUDIO, 0x491c0000, 0x09120000, 0, 16},
+#endif
+#ifdef WAFFLE_USB
+    // USB's own memory: events, TRBs and one block of data, contiguous.
+    {USB_DIAG, 0x491e0000, 0x491e0000, 0, 16},
 #endif
     {STORAGE, 0x49200000, 0x0b000000, 0},
     {RADIO, 0x49201000, 0x09002000, 0},   {RADIO, 0x49202000, 0x09005000, 0},
@@ -2517,6 +2529,9 @@ static void wire(void) {
     map_shared(state_frame, &procs[AUDIO].task, 0x09320000, seL4_AllRights);
     map_shared(state_frame, &procs[RUNTIME].task, 0x07500000, seL4_CanRead);
   }
+#ifdef WAFFLE_USB
+  prepare_process(USB_DIAG);
+#endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page
     // (services/camera/process.rs): its requests and Camera's state. The
@@ -2624,6 +2639,18 @@ static void wire(void) {
                             seL4_ARM_ExecuteNever));
 #endif
   }
+#ifdef WAFFLE_USB
+  // Developer builds: what a computer may see and change over USB, at the
+  // board's own addresses (targets/oneplus-12/usb_service.rs WINDOWS).
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    bool change = (d.pa >= 0x49100000 && d.pa <= 0x49121000) || d.pa == 0x49124000 || d.pa == 0x49140000;
+    bool see = d.pa == 0x49122000 || (d.pa >= 0x49128000 && d.pa <= 0x49130000);
+    if ((change || see) && procs[USB_DIAG].task.pd)
+      for (unsigned k = 0; k < d.pieces; k++)
+        map_shared(d.frame + k, &procs[USB_DIAG].task, d.pa + (k << d.piece_bits), change ? seL4_AllRights : seL4_CanRead);
+  }
+#endif
   // The Sentinel derives its sealing key from the device root key
   // (system/sentinel/seal.rs `master`): the same blob page, read-only, with
   // Storage's attributes. Never the Open Runtime's.
@@ -2998,7 +3025,15 @@ static void wire(void) {
 #else
   device_attrs = seL4_ARM_PageCacheable;
   for (unsigned off = first; off < 720 * 1600 * 4; off += 65536)
+#ifndef WAFFLE_USB
     device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
+#else
+  {
+    device(DISPLAY, 0x79450000 + off, 0x08000000 + off, 16);
+    for (unsigned k = 0; k < WINDOW_COUNT && procs[USB_DIAG].task.pd; k++)
+      map_shared(WINDOW_FIRST + k, &procs[USB_DIAG].task, 0x79450000 + off + k * (65536 / WINDOW_COUNT), seL4_CanRead);
+  }
+#endif
 #ifdef VIOLET_WAFFLE
   // The bootloader's 1440x3168 scanout, where Display scales its 720x1600 rows.
   for (unsigned off = 0; off < WAFFLE_PANEL_BYTES; off += 1u << 20)
@@ -3897,6 +3932,15 @@ void root_main(seL4_BootInfo *bi) {
             seL4_GetMR(1) == report[0])
           report[1] = report[0];
         stop();
+#endif
+#ifdef WAFFLE_USB
+        if (badge == 16 + USB_DIAG) {
+          // The computer asked for a restart: a fault here resets the phone (sel4/kernel.patch).
+          if (seL4_MessageInfo_get_label(msg) == seL4_Fault_VMFault && seL4_GetMR(1) == 0xdead0000)
+            *(volatile unsigned *)0xdead0000 = 0;
+          check(seL4_TCB_Suspend(procs[USB_DIAG].task.thread));
+          continue;
+        }
 #endif
 #ifdef VIOLET_MOTO
         if (badge == 16 + USB_DIAG) {

@@ -9,6 +9,9 @@ static inline seL4_Word board_pa(seL4_Word pa) {
 #ifdef WAFFLE_TOUCH
     if(pa>=0x0f100000 && pa<0x0f400000) return pa; // the phone's own TLMM
 #endif
+#if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
+    if(pa==0x00139000 || (pa>=0x0a600000 && pa<0x0a700000)) return pa; // GCC's USB page, the USB controller
+#endif
     if(pa>=WAFFLE_PANEL && pa<WAFFLE_PANEL+WAFFLE_PANEL_BYTES) return WAFFLE_PANEL_PA+(pa-WAFFLE_PANEL);
     if(pa<0x40000000)
         pa=0x48000000+(pa&0xfffff)+((pa>>24)==0x0a ? 0x100000 : 0);

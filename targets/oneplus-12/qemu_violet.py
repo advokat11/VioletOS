@@ -3,6 +3,12 @@
 import json, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 from PIL import Image
+if "--keep" in sys.argv:    # память в файле и без снимков: для violet_usb.py с VIOLET_QEMU_RAM, до сигнала
+    build, ram = Path(__file__).resolve().parents[2] / "build/sel4/oneplus-12-violet-qemu", sys.argv[sys.argv.index("--keep") + 1]
+    import os
+    os.execvp("timeout", ["timeout", "300", "qemu-system-aarch64", "-M", "virt,gic-version=3,memory-backend=ram", "-cpu", "cortex-a55", "-m", "3G",
+              "-object", f"memory-backend-file,id=ram,size=3G,share=on,mem-path={ram}", "-display", "none", "-serial", f"file:{build}/serial.log",
+              "-no-reboot", "-kernel", str(build / "Image")])
 out = Path(__file__).resolve().parents[2] / "build/sel4/oneplus-12-violet-qemu"
 times = [int(t) for t in sys.argv[1:]] or [20]
 with tempfile.TemporaryDirectory() as t:

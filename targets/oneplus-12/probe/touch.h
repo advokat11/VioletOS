@@ -16,6 +16,32 @@ void touch_pins(void);
 u32 touch_trace(u8 out[16][12]);
 u32 touch_describe(u32 info[3], u8 out[256]);
 
+#ifdef USB_TRY
+u32 usb_try(u32 seconds, u32 out[21]);
+void wdt_pet(void) { smc(0x86000007, 0, 0); }        /* VIRT_WDT_PET: без него телефон падает в дамп */
+/* Проба USB. Итог временем до возврата Android:
+ * действие 9 от компьютера: сразу; иначе по 2 с на последний шаг, 7 и больше: событий нет, сбросов нет, запросов нет. */
+static void usb_bring_up(void) {
+    static u32 out[21];
+    fb_clear(); cx = 0; cy = MARGIN;
+    {
+        puts_("USB: waiting for the computer\n");
+        u32 act = usb_try(25, out);
+        static const char names[][8] = {"stage ", "resets ", "setups ", "events ", "error ", "count "};
+        for (u32 i = 0; i < 6; i++) { puts_(names[i]); hex(out[i]); putch(' '); }
+        puts_("\n");
+        for (u32 i = 6; i < 21; i++) { putch(' '); hex(out[i]); }
+        puts_("\n");
+        if (act) { kv("USB: the computer asked for ", act); reset(); }
+        smc(0x86000007, 0, 0);
+    }
+    u32 k = out[0] < 7 ? out[0] : !out[3] ? (out[5] ? 8 : 7) : !out[1] ? 9 : 10;
+    kv("USB: result ", k);
+    for (u32 i = 0; i < 2 * k; i++) { wait_ms(1000); wdt_pet(); }
+    reset();
+}
+#endif
+
 /* Одна команда RPMh через TCS 0 (активный) драйвера 2; порядок записей из rpmh-rsc.c.
  * 0: выполнена. Чтение кладёт ответ в *v. */
 static u32 rpmh_seen[2];    /* STATUS и CMD_STATUS последней команды, для экрана */

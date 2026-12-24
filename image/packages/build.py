@@ -218,6 +218,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     if target == "moto":
         scripts["radio"] = board / "radio.rs"
         scripts["usb-diagnostics"] = repo / "services/usb-diagnostics/process.rs"
+    waffle_usb = os.environ.get("VIOLET_WAFFLE_USB") if target == "qemu" else None
+    if waffle_usb:  # OnePlus 12, developer builds: a computer's view over USB
+        scripts["usb-diagnostics"] = repo / "targets/oneplus-12/usb_service.rs"
     script = dest / "component.ld"
     ld_text = component_script(arch)
     if not script.is_file() or script.read_text() != ld_text:
@@ -288,7 +291,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         if "entry" in item:
             item["entry"] = repo / item["entry"]
             scripts[item["name"]] = item["entry"]
-    if target == "moto":
+    if target == "moto" or waffle_usb:
         manifest.append({"id": 21, "name": "usb-diagnostics", "required": True})
     if fingerprint_backend is not None and arch == "aarch64":
         manifest.append({"id": 30, "name": "fingerprint", "required": False, "version": 1})
@@ -479,6 +482,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "motion_slow"] if name == "open" and env_snapshot.get("VIOLET_MOTION_SLOW") == "1" else []),
             # OnePlus 12 (targets/oneplus-12): the QEMU system, its frame scaled to the phone's panel.
             *(["--cfg", "waffle_panel"] if target == "qemu" and name == "display" and env_snapshot.get("VIOLET_WAFFLE") == "1" else []),
+            *(["--cfg", "usb_mailbox"] if waffle_usb == "mailbox" and name == "usb-diagnostics" else []),
             *(["--cfg", "qemu_board"] if target=="qemu" and name in ("open", "display") else []),
             *(["--cfg", "qemu_vaud"] if target == "qemu" and arch == "aarch64" and name == "audio" else []),
             *(["--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64" else []),

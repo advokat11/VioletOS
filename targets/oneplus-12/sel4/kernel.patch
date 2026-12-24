@@ -345,11 +345,18 @@ diff -ruN a/src/drivers/serial/config.cmake b/src/drivers/serial/config.cmake
 diff -ruN a/src/kernel/faulthandler.c b/src/kernel/faulthandler.c
 --- a/src/kernel/faulthandler.c	2026-12-24 12:12:38.199169943 +0300
 +++ b/src/kernel/faulthandler.c	2026-12-24 12:12:38.223739232 +0300
-@@ -170,4 +170,6 @@
+@@ -170,4 +170,13 @@
  #endif
  
      setThreadState(tptr, ThreadState_Inactive);
-+    /* VioletOS waffle: auto-reset on unhandled double fault so bring-up stays hands-free. */
++    /* VioletOS waffle: auto-reset on unhandled double fault so bring-up stays hands-free. The
++     * supervisor writes to 0xdead0000 when the computer asks for a restart: that one is planned. */
++    {
++        extern word_t violet_alive;
++        word_t far;
++        __asm__ volatile("mrs %0, far_el1" : "=r"(far));
++        if (far == 0xdead0000) violet_alive = 1;
++    }
 +    halt();
  }
 diff -ruN a/tools/hardware.yml b/tools/hardware.yml

@@ -318,6 +318,9 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     fill_window();
 #endif
 #ifdef TOUCH_SECONDS
+#ifdef USB_TRY
+    usb_bring_up();
+#endif
     touch_bring_up();
 #endif
     puts_("loader: entering seL4\n");

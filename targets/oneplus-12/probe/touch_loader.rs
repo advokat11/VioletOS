@@ -3,6 +3,11 @@
 #![no_main]
 #[path = "../touch.rs"]
 mod touch;
+#[cfg(usb)]
+#[path = "../usb.rs"]
+mod usb;
+#[cfg(usb)]
+mod usb_loader;
 
 /// Copies the report format; returns its length, with the size and tail flags in `info`.
 #[no_mangle]

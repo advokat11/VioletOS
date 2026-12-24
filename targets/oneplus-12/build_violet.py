@@ -30,13 +30,37 @@ def module(name, path):
     return m
 
 
+MOVED = 0x10000000
+PANICS = (b"range end index ", b" out of range for slice ", b"range start index ", b"slice index starts at ", b" but ends at ",
+          b"attempt to divide by zer", b"index out of bounds: the", b" but the index is ")
+
+
+def pointers(one, two):
+    """Абсолютные указатели в загрузчике. Можно только места (файл, длина, строка, столбец) и тексты
+    паники Rust: наш обработчик паники их не читает."""
+    if len(one) != len(two): sys.exit("загрузчик: вторая компоновка другой длины")
+    bad = []
+    for i in range(0, len(one) & ~7, 1 << 16):
+        if one[i:i + (1 << 16)] == two[i:i + (1 << 16)]: continue
+        for j in range(i, min(i + (1 << 16), len(one) & ~7), 8):
+            x, y = struct.unpack_from("<Q", one, j)[0], struct.unpack_from("<Q", two, j)[0]
+            if x == y: continue
+            size = struct.unpack_from("<Q", one, j + 8)[0]
+            if y - x == MOVED and size < 256 and (one[x:x + size].endswith(b".rs") or one[x:x + 24].startswith(PANICS)): continue
+            bad.append(f"{j:#x}: {x:#x} -> {y:#x} {one[x:x + 24] if y - x == MOVED else ''}")
+    if bad: sys.exit("загрузчик: указатели, которые никто не сдвинет:\n" + "\n".join(bad[:20]))
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--qemu", action="store_true")
     ap.add_argument("--seconds", type=int, default=60, help="через сколько секунд сам перезагрузится (0: никогда)")
     ap.add_argument("--touch-seconds", type=int, default=8, help="сколько загрузчик показывает касания до старта")
     ap.add_argument("--touch-timed", action="store_true", help="только опросить сенсор и сообщить итог временем до перезагрузки")
+    ap.add_argument("--usb", action="store_true", help="для разработки: компьютер видит по USB журнал и экран, ставит и запускает программы")
+    ap.add_argument("--usb-try", action="store_true", help="только проверить USB из загрузчика")
     ap.add_argument("--skip-apps", action="store_true", help="взять готовый initfs.cpio")
     a = ap.parse_args()
+    if a.usb: os.environ["VIOLET_WAFFLE_USB"] = "mailbox" if a.qemu else "phone"
     out = B / ("oneplus-12-violet-qemu" if a.qemu else "oneplus-12-violet"); out.mkdir(parents=True, exist_ok=True)
     shift, panel, kram = (0x40000000, 0x50000000, 0x6a000000) if a.qemu else (0x880000000, 0xd5100000, 0xaa000000)
     initfs = B / "oneplus-12-violet-initfs.cpio"
@@ -71,7 +95,7 @@ def main():
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
-               *([] if a.qemu else ["-DWAFFLE_TOUCH"])]
+               *([] if a.qemu else ["-DWAFFLE_TOUCH"]), *(["-DWAFFLE_USB"] if a.usb else [])]
     run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
 
     from firmware import prepare
@@ -122,12 +146,21 @@ def main():
     if not a.qemu:
         # Загрузчик работает с выключенным MMU: без FP и невыровненных обращений.
         run([rustc, "--edition=2021", "--target=aarch64-unknown-none", "--crate-type=staticlib", "-Copt-level=2", "-Cpanic=abort",
-             "-Ctarget-feature=+strict-align,-neon,-fp-armv8", "--cfg", "touch_loader", HERE / "probe/touch_loader.rs", "-o", "touch-loader.a"])
-        touch = [f"-DTOUCH_SECONDS={a.touch_seconds}", *(["-DTOUCH_TIMED"] if a.touch_timed else []), "touch-loader.a", "-Wl,--gc-sections"]
-    run([*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
-         f"-Wl,-T,{HERE / 'probe/link.ld'}", "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S", "-o", "loader.elf"])
+             "-Ctarget-feature=+strict-align,-neon,-fp-armv8", "--cfg", "touch_loader", *(["--cfg", "usb"] if a.usb_try else []), HERE / "probe/touch_loader.rs", "-o", "touch-loader.a"])
+        touch = [f"-DTOUCH_SECONDS={a.touch_seconds}", *(["-DTOUCH_TIMED"] if a.touch_timed else []), *(["-DUSB_TRY"] if a.usb_try else []), "touch-loader.a", "-Wl,--gc-sections"]
+    # Загрузчик скомпонован с адреса 0, а работает с другого, и указатели в данных никто не двигает.
+    # Вторая компоновка с иным адресом их показывает: такие слова меняются.
+    script = (HERE / "probe/link.ld").read_text()
+    if script.count(". = 0;") != 1: sys.exit("link.ld: нет начального адреса")
+    (out / "moved.ld").write_text(script.replace(". = 0;", f". = {MOVED:#x};"))
+    link = [*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
+            "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S"]
+    run([*link, f"-Wl,-T,{HERE / 'probe/link.ld'}", "-o", "loader.elf"])
+    run([*link, f"-Wl,-T,{out / 'moved.ld'}", "-o", "moved.elf"])
+    run(["zig", "objcopy", "-O", "binary", "moved.elf", "moved.bin"])
     base.no_fp(out / "loader.elf")
     run(["zig", "objcopy", "-O", "binary", "loader.elf", "Image"])
+    pointers((out / "Image").read_bytes(), (out / "moved.bin").read_bytes())
     data = (out / "Image").read_bytes(); size = struct.unpack_from("<Q", data, 16)[0]
     for _, p in parts:
         if p.read_bytes() not in data: sys.exit(f"stale {p.name} in Image")
