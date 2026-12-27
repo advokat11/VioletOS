@@ -149,6 +149,30 @@ pub mod keys {
     }
 }
 
+pub mod haptics {
+    pub const REG_FAULT_STATUS: u8 = 0x0c;
+    pub const REG_EN_CTL: u8 = 0x46;
+    pub const REG_VMAX: u8 = 0x48;
+    pub const REG_DRV_WF_SEL: u8 = 0x49;
+    pub const REG_SPMI_PLAY: u8 = 0x4c;
+
+    pub const EN_ON: u8 = 0x80;
+    pub const WF_SINE: u8 = 0x01;
+    pub const PLAY_ON: u8 = 0x88; // PLAY_EN | BRAKE_EN | DIRECT
+    pub const PLAY_OFF: u8 = 0x00;
+
+    pub const DEFAULT_VMAX_MV: u32 = 2400; // 0x30 (50 mV/LSB)
+    pub const MAX_VMAX_MV: u32 = 5000; // safe clamp
+
+    pub fn encode_vmax(mv: u32) -> u8 {
+        (mv.min(MAX_VMAX_MV) / 50) as u8
+    }
+
+    pub fn is_valid_hv_haptics(ty: u8, sub: u8) -> bool {
+        ty == 0x15 && sub == 0x0a
+    }
+}
+
 #[cfg(not(test))]
 mod hw {
     use super::*;
@@ -300,6 +324,76 @@ mod hw {
             }
         }
         false
+    }
+
+    pub fn chnl_write_raw(entry: spmi_v7::Entry, expected_ppid: u16, reg: u8, byte: u8) -> bool {
+        if entry.ppid != expected_ppid || entry.owner != 0 {
+            return false;
+        }
+        let base = SPMI_CHNLS + spmi_v7::chnl_offset(entry.apid);
+        if base + 0x20 > SPMI_CHNLS + 0x40_0000 {
+            return false;
+        }
+        wr32(base + spmi_v7::WDATA0_OFF, u32::from(byte));
+        wr32(base + spmi_v7::CMD_OFF, spmi_v7::fmt_cmd(spmi_v7::OP_EXT_WRITEL, reg, 0));
+        for _ in 0..2048 {
+            let st = rd32(base + spmi_v7::STATUS_OFF) & spmi_v7::STATUS_MASK;
+            if st != 0 {
+                return st == spmi_v7::STATUS_DONE;
+            }
+        }
+        false
+    }
+
+    pub fn spin_us(us: u64) {
+        let freq: u64;
+        let start: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) start, options(nomem, nostack, preserves_flags));
+        }
+        let wait = (freq.max(1) * us) / 1_000_000;
+        loop {
+            let now: u64;
+            unsafe {
+                core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack, preserves_flags));
+            }
+            if now.wrapping_sub(start) >= wait {
+                break;
+            }
+        }
+    }
+
+    pub fn init_haptics() -> (bool, u8, u8) {
+        let Some(hap) = (unsafe { SPMI.hap }) else {
+            return (false, 0xff, 0);
+        };
+        if hap.ppid != PPID_HV_HAPTICS || hap.owner != 0 {
+            return (false, 0xfe, 0);
+        }
+        let ty = obs_read(hap, PERPH_TYPE).unwrap_or(0);
+        let sub = obs_read(hap, PERPH_SUBTYPE).unwrap_or(0);
+        if !haptics::is_valid_hv_haptics(ty, sub) {
+            return (false, 0xfd, 0);
+        }
+        let vmax = haptics::encode_vmax(haptics::DEFAULT_VMAX_MV);
+        let ok = chnl_write_raw(hap, PPID_HV_HAPTICS, haptics::REG_SPMI_PLAY, haptics::PLAY_OFF)
+            && chnl_write_raw(hap, PPID_HV_HAPTICS, haptics::REG_VMAX, vmax)
+            && chnl_write_raw(hap, PPID_HV_HAPTICS, haptics::REG_DRV_WF_SEL, haptics::WF_SINE)
+            && chnl_write_raw(hap, PPID_HV_HAPTICS, haptics::REG_EN_CTL, haptics::EN_ON);
+        let fault = obs_read(hap, haptics::REG_FAULT_STATUS).unwrap_or(0xff);
+        (ok && (fault & 0x07) == 0, fault, vmax)
+    }
+
+    pub fn haptics_set(on: bool) -> bool {
+        let Some(hap) = (unsafe { SPMI.hap }) else { return false };
+        let val = if on { haptics::PLAY_ON } else { haptics::PLAY_OFF };
+        chnl_write_raw(hap, PPID_HV_HAPTICS, haptics::REG_SPMI_PLAY, val)
+    }
+
+    pub fn haptics_fault() -> u8 {
+        let Some(hap) = (unsafe { SPMI.hap }) else { return 0xff };
+        obs_read(hap, haptics::REG_FAULT_STATUS).unwrap_or(0xff)
     }
 
     pub fn read_rtc_epoch() -> Option<u32> {
@@ -503,9 +597,47 @@ pub fn radio_rails(_: bool) -> Message {
 }
 
 #[cfg(not(test))]
+pub struct WaffleMotor {
+    pub ready: bool,
+    pub player: crate::process::motor::Player,
+    pub plays: u32,
+    pub fault: u8,
+    pub vmax_reg: u8,
+    pub stuck: u8,
+}
+
+#[cfg(not(test))]
+impl WaffleMotor {
+    fn write_diag(&self) {
+        hw::diag_wr(32, u32::from(self.ready));
+        hw::diag_wr(33, self.plays);
+        hw::diag_wr(34, u32::from(self.fault));
+        hw::diag_wr(35, u32::from(self.vmax_reg));
+    }
+
+    fn set(&mut self, on: bool) {
+        if !self.ready {
+            return;
+        }
+        if hw::haptics_set(on) {
+            if on {
+                self.plays = self.plays.wrapping_add(1);
+            } else {
+                self.stuck = 0;
+            }
+        } else if !on {
+            self.stuck = 1;
+        }
+        self.fault = hw::haptics_fault();
+        self.write_diag();
+    }
+}
+
+#[cfg(not(test))]
 pub struct Hardware {
     domains: [hw::Domain; 4],
     cur_level: usize,
+    motor: WaffleMotor,
 }
 
 #[cfg(not(test))]
@@ -521,11 +653,83 @@ impl Hardware {
         hw::diag_wr(31, battery_percent() as u32);
         let domains = hw::probe_epss();
         hw::diag_wr(30, 2);
-        Self { domains, cur_level: 2 }
+
+        let (ready, fault, vmax_reg) = hw::init_haptics();
+        let mut motor = WaffleMotor {
+            ready,
+            player: crate::process::motor::Player::new(),
+            plays: 0,
+            fault,
+            vmax_reg,
+            stuck: 0,
+        };
+        if motor.ready {
+            // Single crisp 12 ms startup confirmation tick.
+            motor.set(true);
+            hw::spin_us(12_000);
+            motor.set(false);
+        } else {
+            motor.write_diag();
+        }
+        Self { domains, cur_level: 2, motor }
     }
 
     pub fn start_point(&self) -> usize {
         self.cur_level
+    }
+
+    pub fn haptic(&mut self, count: u32, data: &[u8], now_us: u64, live: bool) -> Message {
+        if self.motor.ready {
+            if let Some(p) = crate::process::motor::Pattern::decode(count, data).map(|p| p.rendered(crate::process::motor::Render::EXACT)) {
+                if live {
+                    let on = self.motor.player.start(p, now_us);
+                    self.motor.set(on);
+                } else {
+                    let mut left = crate::process::motor::SYNC_MAX_MS * 1000;
+                    for (i, &ms) in p.steps().iter().enumerate() {
+                        if left == 0 { break; }
+                        let us = (u32::from(ms) * 1000).min(left);
+                        self.motor.set(i & 1 == 0);
+                        hw::spin_us(u64::from(us));
+                        left -= us;
+                    }
+                    self.motor.set(false);
+                }
+            }
+        }
+        key()
+    }
+
+    pub fn motor_tick(&mut self, now_us: u64) {
+        if let Some(on) = self.motor.player.advance(now_us) {
+            self.motor.set(on);
+        }
+        if self.motor.stuck > 0 {
+            self.motor.set(false);
+        }
+    }
+
+    pub fn motor_wake_ms(&self, now_us: u64) -> Option<u64> {
+        self.motor.player.wake_in_ms(now_us).or((self.motor.stuck > 0).then_some(5))
+    }
+
+    pub fn motor_playing(&self) -> bool {
+        self.motor.player.playing()
+    }
+
+    pub fn motor_status(&self) -> Message {
+        let mut r = Message::result(u32::from(self.motor.ready));
+        r.arg = self.motor.plays;
+        r.data[0] = self.motor.fault;
+        r.data[1] = self.motor.vmax_reg;
+        r.data[2] = self.motor.stuck;
+        r
+    }
+
+    pub fn motor_table(&self) -> Message {
+        let mut r = Message::result(0x7001_0000);
+        r.arg = 0x7f0 | (0x24f << 16);
+        r
     }
 }
 
@@ -635,5 +839,18 @@ mod tests {
         assert!(!keys::decode_vol_up(1));
         assert_eq!(keys::sdam_reason_byte(0x01, 0x02), 0x05);
         assert_eq!(keys::sdam_reason_byte(0xfe, 0x02), 0x04);
+    }
+
+    #[test]
+    fn haptics_vmax_and_identity() {
+        assert_eq!(haptics::encode_vmax(0), 0);
+        assert_eq!(haptics::encode_vmax(2400), 0x30);
+        assert_eq!(haptics::encode_vmax(5000), 0x64);
+        assert_eq!(haptics::encode_vmax(9999), 0x64); // clamped <= 5000 mV
+        assert!(haptics::is_valid_hv_haptics(0x15, 0x0a));
+        assert!(!haptics::is_valid_hv_haptics(0x15, 0x09));
+        assert!(!haptics::is_valid_hv_haptics(0x10, 0x0a));
+        assert_eq!(haptics::PLAY_ON, 0x88);
+        assert_eq!(haptics::PLAY_OFF, 0x00);
     }
 }

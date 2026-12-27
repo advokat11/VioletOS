@@ -11,7 +11,7 @@ pub mod charger;
 #[path = "suspend.rs"]
 pub mod suspend;
 /// The vibration motor's gate and pattern steps (the handset; host-tested).
-#[cfg_attr(not(fogona_power), allow(dead_code))]
+#[cfg_attr(not(any(fogona_power, waffle_power)), allow(dead_code))]
 #[path = "motor.rs"]
 pub mod motor;
 
@@ -30,7 +30,7 @@ pub fn now_ms() -> u64 {
 }
 
 /// Microseconds since boot (the motor's steps are a few milliseconds).
-#[cfg_attr(not(fogona_power), allow(dead_code))]
+#[cfg_attr(not(any(fogona_power, waffle_power)), allow(dead_code))]
 pub fn now_us() -> u64 {
     (u128::from(counter()) * 1000 / u128::from(unsafe { ticks_per_ms }.max(1))) as u64
 }
@@ -205,14 +205,14 @@ pub fn run() -> ! {
     // its slowest point here (targets/moto-g-pure/power.rs).
     let mut board = power_backend::Hardware::start();
     manager.dvfs.current = board.start_point();
-    #[cfg(fogona_power)]
+    #[cfg(any(fogona_power, waffle_power))]
     manager.tick(&mut board, now_ms());
     // When the governors last ran (they wait while the motor plays).
     let mut governed = now_ms();
     loop {
         // The motor's step that is due ends first (a pattern's steps are
         // milliseconds long).
-        #[cfg(fogona_power)]
+        #[cfg(any(fogona_power, waffle_power))]
         board.motor_tick(now_us());
         // The governors, the lapse of locks and the wake sources run on every
         // request and, with the timekeeper, on Power's own deadlines while
@@ -238,7 +238,7 @@ pub fn run() -> ! {
             // While a pattern plays, only its next step (the governors wait
             // for its end, below: their deadline would only wake Power for
             // nothing, again and again once it is due).
-            #[cfg(fogona_power)]
+            #[cfg(any(fogona_power, waffle_power))]
             let next = board.motor_wake_ms(now_us()).or(next);
             if let Some(ms) = next {
                 unsafe { timekeeper_arm_ms(ms.min(60_000) as u32) };
@@ -249,7 +249,7 @@ pub fn run() -> ! {
         // step that is due ends at once (the governors below may read the
         // battery over I2C). The haptic's answer is also the power key's
         // reading (protocol.rs POWER_HAPTIC).
-        #[cfg(fogona_power)]
+        #[cfg(any(fogona_power, waffle_power))]
         let mut haptic = if caller == 3 && m.key == POWER && m.op == EXECUTE && m.value & !0xff == POWER_HAPTIC {
             Some(board.haptic(m.value & 0xff, &m.data, now_us(), unsafe { timekeeper_live() } != 0))
         } else {
@@ -259,9 +259,9 @@ pub fn run() -> ! {
         // While a pattern plays the governors wait for its end (a pattern is
         // at most a few hundred ms): their work would hold a step's end. A
         // stream of patterns holds them a quarter of a second at most.
-        #[cfg(fogona_power)]
+        #[cfg(any(fogona_power, waffle_power))]
         let playing = board.motor_playing();
-        #[cfg(not(fogona_power))]
+        #[cfg(not(any(fogona_power, waffle_power)))]
         let playing = false;
         let now = now_ms();
         if !playing || now.saturating_sub(governed) >= 250 {
@@ -273,16 +273,16 @@ pub fn run() -> ! {
             continue;
         }
         let reply = match (caller,m.key,m.op) {
-            #[cfg(fogona_power)]
+            #[cfg(any(fogona_power, waffle_power))]
             (3,POWER,EXECUTE) if haptic.is_some() => haptic.take().unwrap_or_default(),
-            #[cfg(fogona_power)]
+            #[cfg(any(fogona_power, waffle_power))]
             (3,POWER,GET) if m.value == POWER_HAPTIC => board.motor_status(),
-            #[cfg(fogona_power)]
+            #[cfg(any(fogona_power, waffle_power))]
             (3,POWER,GET) if m.value == POWER_HAPTIC | 1 => board.motor_table(),
             // The front camera's DVDD (PM6125 GPIO1), for Camera alone.
             #[cfg(fogona_power)]
             (CAMERA_COMPONENT,CAMERA_DVDD,EXECUTE) if m.value <= 1 => board.camera_dvdd(m.value == 1),
-            #[cfg(fogona_power)]
+            #[cfg(any(fogona_power, waffle_power))]
             (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]
             (21,0x4057,EXECUTE) => power_backend::usb_supply(),

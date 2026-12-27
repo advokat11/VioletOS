@@ -626,6 +626,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
             *(["--cfg", "waffle_ufs"] if ufs_probe is not None and name == "storage" else []),
             *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
+            *(["--cfg", "waffle_power"] if target == "qemu" and power_backend is not None and name == "power" else []),
             *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
             *(["--cfg", "usb_coherent_shot"] if coherent_shot and name == "open" else []),
             *(["--cfg", "fogona_wlan"] if target == "fogona" and radio_objects and name in ("radio", "launcher") else []),

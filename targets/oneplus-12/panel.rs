@@ -16,13 +16,36 @@ pub fn present(scanout: usize, y0: u32, y1: u32) {
     }
     let (top, bottom) = (first(y0), first(y1));
     unsafe {
+        let mut prev_sy = usize::MAX;
+        let mut dst_row = (PANEL + top * PW * 4) as *mut u64;
         for y in top..bottom {
-            let src = (scanout + y * 50 / 99 * W * 4) as *const u32;
-            let dst = (PANEL + y * PW * 4) as *mut u64;
-            for x in 0..W {
-                let p = src.add(x).read_volatile() as u64 | 0xff00_0000;
-                dst.add(x).write(p << 32 | p);
+            let sy = y * 50 / 99;
+            if sy == prev_sy {
+                // Duplicate row directly inside panel memory instead of re-expanding.
+                let src_prev = dst_row.sub(W);
+                core::ptr::copy_nonoverlapping(src_prev, dst_row, W);
+            } else {
+                let src = core::slice::from_raw_parts((scanout + sy * W * 4) as *const u32, W);
+                let mut x = 0usize;
+                while x + 4 <= W {
+                    let p0 = u64::from(src[x]) | 0xff00_0000;
+                    let p1 = u64::from(src[x + 1]) | 0xff00_0000;
+                    let p2 = u64::from(src[x + 2]) | 0xff00_0000;
+                    let p3 = u64::from(src[x + 3]) | 0xff00_0000;
+                    dst_row.add(x).write(p0 << 32 | p0);
+                    dst_row.add(x + 1).write(p1 << 32 | p1);
+                    dst_row.add(x + 2).write(p2 << 32 | p2);
+                    dst_row.add(x + 3).write(p3 << 32 | p3);
+                    x += 4;
+                }
+                while x < W {
+                    let p = u64::from(src[x]) | 0xff00_0000;
+                    dst_row.add(x).write(p << 32 | p);
+                    x += 1;
+                }
+                prev_sy = sy;
             }
+            dst_row = dst_row.add(W);
         }
         let ctr: u64;
         core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);

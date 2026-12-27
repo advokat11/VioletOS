@@ -425,6 +425,62 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
             }
         }
         m3[63] = hits;
+        /* Strictly read-only Milestone 5 probe -> WIN(0x4912f100) (words 64..127 of same page). */
+        volatile u32 *m5 = (volatile u32 *)WIN(0x4912f100ul);
+        for (u32 i = 0; i < 64; i++) m5[i] = 0;
+        m5[0] = 0x4d355052u; /* "M5PR" */
+        /* SMEM TOC at 0x81eff000 (smem_region@81d00000 + 0x1ff000). */
+        m5[1] = m3_safe_rd32(0x81eff000ul);
+        m5[4] = (u32)m3_fault;
+        if (!m3_fault) {
+            m5[2] = m3_safe_rd32(0x81eff004ul);
+            m5[3] = m3_safe_rd32(0x81eff008ul);
+            u32 thits = 0;
+            u32 tcnt = m5[3];
+            if (m5[1] == 0x434f5424u && tcnt <= 64) {
+                for (u32 i = 0; i < tcnt && i < 16 && thits < 6; i++) {
+                    u64 e = 0x81eff000ul + 32ul + 48ul * i;
+                    u32 off = m3_safe_rd32(e);
+                    u32 sz = m3_safe_rd32(e + 4);
+                    u32 hosts = m3_safe_rd32(e + 12);
+                    if (m3_fault) break;
+                    if (sz != 0 && (hosts & 0xffffu) <= 16 && ((hosts >> 16) & 0xffffu) <= 16) {
+                        m5[5 + 3 * thits] = hosts;
+                        m5[6 + 3 * thits] = off;
+                        m5[7 + 3 * thits] = sz;
+                        thits++;
+                    }
+                }
+            }
+            m5[23] = thits;
+        }
+        /* MDSS INTF (0x0ae36000) + 5 ms delta + DSI0 (0x0ae94000) + MDP (0x0ae00000). */
+        static const u32 intf_offs[10] = { 0x000, 0x004, 0x008, 0x00c, 0x01c, 0x024, 0x0a8, 0x0ac, 0x0b0, 0x170 };
+        for (u32 i = 0; i < 10; i++) {
+            u32 v = m3_safe_rd32(0x0ae36000ul + intf_offs[i]);
+            m5[24 + i] = m3_fault ? (0xe0000000u | (u32)(m3_fault & 0xfffffffu)) : v;
+        }
+        wait_ms(5);
+        m5[34] = m3_safe_rd32(0x0ae360acul);
+        m5[35] = m3_safe_rd32(0x0ae360b0ul);
+        static const u32 dsi_offs[7] = { 0x004, 0x008, 0x00c, 0x03c, 0x084, 0x110, 0x11c };
+        for (u32 i = 0; i < 7; i++) {
+            u32 v = m3_safe_rd32(0x0ae94000ul + dsi_offs[i]);
+            m5[36 + i] = m3_fault ? (0xe0000000u | (u32)(m3_fault & 0xfffffffu)) : v;
+        }
+        m5[43] = m3_safe_rd32(0x0ae00000ul);
+        /* Adreno 750 RBBM / GMU / CHIP_ID. */
+        static const u64 gpu_addrs[3] = { 0x03d00000ul, 0x03d6a000ul, 0x03d00500ul };
+        for (u32 i = 0; i < 3; i++) {
+            m5[44 + 2 * i] = m3_safe_rd32(gpu_addrs[i]);
+            m5[45 + 2 * i] = (u32)m3_fault;
+        }
+        /* QUPv3 SE14 BT HS-UART (0x00898000). */
+        static const u64 bt_addrs[3] = { 0x00898000ul, 0x00898040ul, 0x00898080ul };
+        for (u32 i = 0; i < 3; i++) {
+            m5[50 + 2 * i] = m3_safe_rd32(bt_addrs[i]);
+            m5[51 + 2 * i] = (u32)m3_fault;
+        }
         cache(WIN(0x4912f000ul), WIN(0x49130000ul), 1);
     }
 #endif
