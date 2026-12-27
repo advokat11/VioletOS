@@ -6,40 +6,22 @@ import SwiftUI
 
 struct AgentWindow: View {
     @ObservedObject var host: HostModel
-    @State private var drafts: [String: String] = [:]
+    /// what is being written to each phone (the stores outlive switching between phones)
     @State private var pairing = false
     @AppStorage("appearance") private var appearance: Appearance = .system
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
-    @ObservedObject private var router = ShellRouter.shared
-
-    /// The active conversation is scoped to this instance’s selected phone or emulator.
-    private var phone: PairedPhone? { host.shownPhone }
 
     var body: some View {
         Group {
-            if router.previewOnly && !onboarding.needed {
-                PhonePanel(emulator: Emulator.shared, close: { router.showChat() },
-                           pair: { router.showChat(); router.pending = .violetTab },
-                           showChat: true)
-                    .padding(.top, 40)
-                    .background(Violet.side)
-                    .background(WindowChrome())
-            } else if onboarding.needed {
+            if onboarding.needed {
                 // first run: which models to use, before anything else (never a phone)
                 OnboardingView(onboarding: onboarding, chat: .shared, host: host)
-            } else if let phone, let model = host.tenants[phone.key] {
-                LiveConversation(model: model, discreet: phone.discreet, draft: Binding(
-                    get: { drafts[phone.key, default: ""] },
-                    set: { drafts[phone.key] = $0 }), pair: { pairing = true })
-                    .id(phone.key)
-                    .onAppear { model.start() }
             } else {
-                // no phone's agent: ChatGPT answers from this Mac
+                // one conversation, whatever devices are here: the Mac's current chat
                 MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
-        .frame(minWidth: router.previewOnly && !onboarding.needed ? 340 : 760,
-               maxWidth: router.previewOnly && !onboarding.needed ? 340 : .infinity, minHeight: 560)
+        .frame(minWidth: onboarding.needed ? 760 : 340, minHeight: 560)
         .ignoresSafeArea()
         .modifier(WhatsNewPresentation(controller: host.whatsNew, onboarding: onboarding.needed, pairing: pairing))
         .preferredColorScheme(appearance.scheme)
@@ -142,6 +124,7 @@ struct PhoneDetails: View {
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
             row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : model.codexSignIn == .inBrowser ? "Signing in…" : "Not signed in")
+            row("Claude Code", model.claudeSignIn == .signedIn ? "Signed in" : model.claudeSignIn == .inBrowser ? "Signing in…" : "Not signed in")
             row("Google Antigravity", model.antigravitySignIn == .signedIn ? "Signed in" : model.antigravitySignIn == .inBrowser ? "Signing in…" : "Not signed in")
             if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
                 Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
@@ -152,6 +135,12 @@ struct PhoneDetails: View {
                 } else if model.codexSignIn != .signedIn {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                         .accessibilityIdentifier("phone_details.signin_chatgpt")
+                }
+                if model.claudeSignIn == .inBrowser {
+                    Button("Cancel Claude sign-in", action: model.cancelClaudeSignIn).buttonStyle(Pill())
+                } else if model.claudeSignIn != .signedIn {
+                    Button("Sign in to Claude", action: model.signInToClaude).buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.signin_claude")
                 }
                 if model.antigravitySignIn == .inBrowser {
                     Button("Cancel Antigravity sign-in", action: model.cancelAntigravitySignIn).buttonStyle(Pill())
@@ -335,7 +324,7 @@ struct PairingGuide: View {
             switch mode {
             case .showCode:
                 PairingCode(host: host, preview: preview)
-                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone.")
+                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone. The code works once.")
                     .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -380,16 +369,17 @@ private struct PairingCode: View {
             .frame(width: 236, height: 236)
             .animation(.easeOut(duration: 0.25), value: code)
 
-            if code != nil && !relayDown && host.pairingError == nil {
-                Text("On your phone, open Agent and tap Scan the Mac’s code. The code works once.")
-                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
-                    .multilineTextAlignment(.center).frame(maxWidth: 320)
-            }
-
             if let error = host.pairingError {
                 Text(error).font(Violet.text(13)).foregroundStyle(Violet.ink)
                     .multilineTextAlignment(.center).frame(maxWidth: 320)
                     .accessibilityIdentifier("pairing.error")
+                if !host.pairingKeysAvailable {
+                    // the same keys link Preview to this Mac: what else waits on them is said here too
+                    Text("Until then, apps you build can’t be installed in Preview either.")
+                        .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        .multilineTextAlignment(.center).frame(maxWidth: 320)
+                        .accessibilityIdentifier("pairing.error.preview")
+                }
             } else if relayDown {
                 Text("This Mac can’t reach the relay. Check its internet connection and try again.")
                     .font(Violet.text(13)).foregroundStyle(Violet.ink).multilineTextAlignment(.center)
