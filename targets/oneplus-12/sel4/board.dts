@@ -20,9 +20,9 @@
         compatible = "violet,fb-console";
         reg = <0x0 0xd59ca000 0x0 0x180000>;
     };
-    memory@aa000000 {
+    memory@ac000000 {
         device_type = "memory";
-        reg = <0x0 0xaa000000 0x0 0x04000000>;
+        reg = <0x0 0xac000000 0x0 0x03000000>;
     };
     /* seL4 работает на ядре 7 (загрузчик, FAST_CORE): его редистрибьютор 17180000 + 7 * 40000. */
     gic: interrupt-controller@17100000 {

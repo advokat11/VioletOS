@@ -217,9 +217,9 @@ void probe_fault(u64 esr, u64 elr, u64 far) {
 #ifdef PROBE_QEMU
 #define KRAM_PA 0x6a000000ul
 #else
-#define KRAM_PA 0xaa000000ul        /* memory@ в sel4/board.dts */
+#define KRAM_PA 0xac000000ul        /* memory@ в sel4/board.dts */
 #endif
-#define KRAM_SIZE 0x04000000ul
+#define KRAM_SIZE 0x03000000ul
 #define ROOT_PA   (KRAM_PA + 0x400000ul)
 #ifdef VIOLET
 #define ROOT_VA   0x100000ul        /* супервизор VioletOS, окно 3 МиБ */

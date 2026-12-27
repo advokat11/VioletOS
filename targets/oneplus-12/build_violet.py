@@ -62,7 +62,7 @@ def main():
     a = ap.parse_args()
     if a.usb: os.environ["VIOLET_WAFFLE_USB"] = "mailbox" if a.qemu else "phone"
     out = B / ("oneplus-12-violet-qemu" if a.qemu else "oneplus-12-violet"); out.mkdir(parents=True, exist_ok=True)
-    shift, panel, kram = (0x40000000, 0x50000000, 0x6a000000) if a.qemu else (0x880000000, 0xd5100000, 0xaa000000)
+    shift, panel, kram = (0x40000000, 0x50000000, 0x6a000000) if a.qemu else (0x880000000, 0xd5100000, 0xac000000)
     initfs = B / "oneplus-12-violet-initfs.cpio"
     apps = None
     if not (a.skip_apps and initfs.is_file()):
@@ -165,7 +165,7 @@ def main():
     for _, p in parts:
         if p.read_bytes() not in data: sys.exit(f"stale {p.name} in Image")
     data += bytes(size - len(data)); (out / "Image").write_bytes(data)
-    if 0xa8010000 + len(data) > 0xaa000000: sys.exit("образ доходит до RAM ядра")
+    if not a.qemu and 0xa8010000 + len(data) > kram: sys.exit("образ доходит до RAM ядра")
     (out / "boot.img").write_bytes(pack_boot_v4(data))
     print(out / "boot.img", len(data), "supervisor", len(root), "initfs", initfs.stat().st_size)
 
