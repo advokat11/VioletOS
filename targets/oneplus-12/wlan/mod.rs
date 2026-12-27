@@ -75,19 +75,60 @@ mod tests {
 
     #[test]
     fn wmi_builders_and_beacon_parser() {
-        let mut out = [0u8; 128];
+        let mut out = [0u8; 512];
         let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
-        let n = ce_htc_wmi::build_vdev_create(&mut out, 0, mac);
+        let n = ce_htc_wmi::build_vdev_create(&mut out, 0, mac, 2);
         assert_eq!(&out[0..4], &ce_htc_wmi::WMI_VDEV_CREATE_CMDID.to_le_bytes());
         assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n], 0x56).unwrap().len(), 44);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n], 0x12).unwrap().len(), 32);
 
-        let n2 = ce_htc_wmi::build_vdev_install_key(&mut out, 0, mac, 0, 4, &[0xab; 16]);
+        let ns = ce_htc_wmi::build_vdev_set_param(&mut out, 0, ce_htc_wmi::WMI_VDEV_PARAM_TX_ENCAP_TYPE, 2);
+        assert_eq!(&out[0..4], &ce_htc_wmi::WMI_VDEV_SET_PARAM_CMDID.to_le_bytes());
+        assert_eq!(ns, 4 + 4 + 12);
+
+        let nst = ce_htc_wmi::build_vdev_start(&mut out, 0, 5180, b"TestNet");
+        assert_eq!(&out[0..4], &ce_htc_wmi::WMI_VDEV_START_CMDID.to_le_bytes());
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nst], 0x58).unwrap().len(), 112);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nst], 0x50).unwrap().len(), 24);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nst], 0x12).unwrap().len(), 0);
+
+        let nu = ce_htc_wmi::build_vdev_up(&mut out, 0, 7, mac);
+        assert_eq!(&out[0..4], &ce_htc_wmi::WMI_VDEV_UP_CMDID.to_le_bytes());
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nu], 0x5c).unwrap().len(), 32);
+
+        assert_eq!(ce_htc_wmi::build_vdev_stop(&mut out, 0), 12);
+        assert_eq!(ce_htc_wmi::build_vdev_down(&mut out, 0), 12);
+        assert_eq!(ce_htc_wmi::build_peer_create(&mut out, 0, mac), 4 + 4 + 16);
+        assert_eq!(ce_htc_wmi::build_peer_delete(&mut out, 0, mac), 4 + 4 + 12);
+        assert_eq!(ce_htc_wmi::build_peer_set_param(&mut out, 0, mac, ce_htc_wmi::WMI_PEER_AUTHORIZE, 1), 4 + 4 + 20);
+
+        let nq = ce_htc_wmi::build_peer_reorder_queue_setup(&mut out, 0, mac, 16, 0xb1f1_4000, 1);
+        assert_eq!(&out[0..4], &ce_htc_wmi::WMI_PEER_REORDER_QUEUE_SETUP_CMDID.to_le_bytes());
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nq], 0x227).unwrap().len(), 36);
+
+        let n2 = ce_htc_wmi::build_vdev_install_key(
+            &mut out, 0, mac, 0, ce_htc_wmi::WMI_KEY_PAIRWISE,
+            ce_htc_wmi::WMI_CIPHER_AES_CCM, &[1, 2, 3, 4, 5, 6], &[0xab; 16],
+        );
         assert_eq!(&out[0..4], &ce_htc_wmi::WMI_VDEV_INSTALL_KEY_CMDID.to_le_bytes());
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n2], 0x60).unwrap().len(), 100);
         assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n2], 0x11).unwrap(), &[0xab; 16]);
+        assert_eq!(n2, 4 + 104 + 4 + 16);
 
-        let n3 = ce_htc_wmi::build_peer_assoc(&mut out, 0, mac, 3, 0x431);
+        let n3 = ce_htc_wmi::build_peer_assoc(&mut out, 0, mac, 3, 0x431, 5180, &[0x8c, 0x12, 0x18], false);
         assert_eq!(&out[0..4], &ce_htc_wmi::WMI_PEER_ASSOC_CMDID.to_le_bytes());
-        assert!(n3 > 8);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n3], 0x65).unwrap().len(), 244);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..n3], 0x66).unwrap().len(), 20);
+        assert!(n3 == 4 + 248 + (4 + 4) + 4 + 24 + 4 + 4 + 4 + 4);
+
+        let nm = ce_htc_wmi::build_mgmt_tx(&mut out, 0, 5, 5180, 0xb1f1_8000, &[0xb0; 30]);
+        assert_eq!(&out[0..4], &ce_htc_wmi::WMI_MGMT_TX_CMDID.to_le_bytes());
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nm], 0x1a6).unwrap().len(), 32);
+        assert_eq!(ce_htc_wmi::wmi_tlv_find(&out[4..nm], 0x11).unwrap().len(), 32);
+
+        // HTT PEER_MAP3 parser
+        let pm3 = [0x2bu8, 0x00, 0x07, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00];
+        assert_eq!(ce_htc_wmi::parse_htt_peer_map(&pm3), Some((0, 7, 10)));
 
         let mut beacon = vec![0u8; 36];
         beacon[0] = 0x80; // Beacon
@@ -118,12 +159,56 @@ mod tests {
         assert_eq!(frame.len(), 18);
         assert_eq!(dp::eth_type(frame), Some(dp::ETHERTYPE_EAPOL));
 
-        let mut desc = [0u8; 32];
-        dp::build_tcl_tx_desc(&mut desc, 0xb0a0_1000, 117, 2, 0, true);
-        assert_eq!(&desc[0..4], &0xb0a0_1000u32.to_le_bytes());
-        let w3 = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
-        assert_eq!(w3 & 3, 2);
-        assert_ne!(w3 & (1 << 22), 0);
+        // Exact ath12k TCL TX descriptor
+        let mut desc = [0u32; 8];
+        dp::build_tcl_tx_desc(&mut desc, 0xb1f2_0000, 3, 117, 0, 0, 0, 0, 7, 10);
+        assert_eq!(desc[0], 0xb1f2_0000);
+        assert_eq!((desc[1] >> 8) & 0xf, dp::HAL_RX_BUF_RBM_SW0_BM);
+        assert_eq!((desc[1] >> 12) & 0xfffff, 3);
+        assert_eq!(desc[3] >> 16, 1); // HTT_TCL_META_DATA_TYPE = 1, vdev = 0
+        assert_eq!(desc[4] & 0xffff, 117);
+        assert_eq!(desc[5] & 1, 1); // TID_OVERWRITE
+        assert_eq!(desc[6] & 0xfffff, 7);
+        assert_eq!((desc[6] >> 20) & 0xf, 10);
+        assert_eq!(dp::TCL_BANK0_CFG_STA_ETH, 0x4804);
+
+        // WBM TX completion parser (cookie=5 in info0[29:18])
+        let wbm = [0, 0, (5 << 18) | (1 << 13), 2 << 24, 0, 0, 0, 0];
+        let wc = dp::parse_wbm_tx_compl(&wbm);
+        assert_eq!(wc.cookie, 5);
+        assert_eq!(wc.tqm_reason, 1);
+        assert_eq!(wc.tx_count, 2);
+
+        // REO dest parser + Ethernet2 decap with l3_pad=2
+        let msdu_info0 = 1u32 | 2u32 | (18u32 << 3) | (u32::from(dp::DECAP_ETHERNET2_DIX) << 29);
+        let reo_w = [0, 42 << 12, 0, 0, msdu_info0, 0, 0, 1 << 1];
+        let rd = dp::parse_reo_dest_desc(&reo_w);
+        assert_eq!(rd.cookie, 42);
+        assert_eq!(rd.msdu_len, 18);
+        assert_eq!(rd.decap, dp::DECAP_ETHERNET2_DIX);
+        assert_eq!(dp::rx_l3_pad_from_word48(2u32 << 26), 2);
+        let mut rx_eth = vec![0u8; 2048];
+        rx_eth[dp::RX_PAYLOAD_OFF + 2 + 12..dp::RX_PAYLOAD_OFF + 2 + 14].copy_from_slice(&[0x08, 0x06]);
+        let mut out_eth = [0u8; 64];
+        let got = dp::extract_rx_ethernet(&rx_eth, &rd, 2, &mut out_eth).unwrap();
+        assert_eq!(got.len(), 18);
+        assert_eq!(dp::eth_type(got), Some(dp::ETHERTYPE_ARP));
+
+        // REO queue descriptor (NON_QOS and QoS TID 0)
+        let mut q = [0u8; 512];
+        dp::build_reo_qdesc(&mut q, dp::HAL_DESC_REO_NON_QOS_TID, 1, true);
+        let hdr = u32::from_le_bytes([q[0], q[1], q[2], q[3]]);
+        assert_eq!(hdr & 0xf, dp::HAL_DESC_REO_OWNED);
+        assert_eq!((hdr >> 4) & 0xf, dp::HAL_DESC_REO_QUEUE_DESC);
+        let info0 = u32::from_le_bytes([q[8], q[9], q[10], q[11]]);
+        assert_ne!(info0 & 1, 0); // VLD
+        assert_ne!(info0 & (1 << 8), 0); // RETRY for win==1
+        assert_ne!(info0 & (1 << 21), 0); // PN_CHECK
+        assert_eq!((info0 >> 25) & 3, 1); // PN_SIZE_48
+        dp::build_reo_qdesc(&mut q, 0, 2, false);
+        let ehdr1 = u32::from_le_bytes([q[128], q[129], q[130], q[131]]);
+        assert_eq!(ehdr1 & 0xf, dp::HAL_DESC_REO_OWNED);
+        assert_eq!((ehdr1 >> 4) & 0xf, dp::HAL_DESC_REO_QUEUE_EXT_DESC);
     }
 
     #[test]

@@ -21,8 +21,14 @@ enum {
   WAFFLE_WLAN_DIAG_USB_VA = 0x49127000u,
   WAFFLE_BT_DIAG_VA = 0x0c029000u,
   WAFFLE_BT_DIAG_USB_VA = 0x49125000u,
+  WAFFLE_POWER_DIAG_RADIO_VA = 0x0c02a000u,
+  WAFFLE_NET2_RADIO_VA = 0x0b000000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
+
+#ifdef WAFFLE_POWER
+static seL4_CPtr waffle_power_diag_frame;
+#endif
 
 #ifdef WAFFLE_USB
 static seL4_CPtr waffle_usb_irq_handler;
@@ -92,6 +98,7 @@ static inline void waffle_usb_irq(void) {
 static inline void waffle_power_diag_init(void) {
   if (!procs[POWER].task.pd) return;
   seL4_CPtr pframe = create(ram, seL4_ARM_SmallPageObject);
+  waffle_power_diag_frame = pframe;
   map_shared(pframe, &procs[POWER].task, WAFFLE_POWER_DIAG_VA, seL4_AllRights);
   /* Mint badged seL4_CapSMC caps for PSCI SYSTEM_OFF (slot 14) and SYSTEM_RESET (slot 16). */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS,
@@ -162,6 +169,22 @@ static inline void waffle_wlan_init(void) {
     }
   }
 #endif
+#ifdef WAFFLE_POWER
+  if (waffle_power_diag_frame)
+    map_shared(waffle_power_diag_frame, &procs[RADIO].task, WAFFLE_POWER_DIAG_RADIO_VA, seL4_CanRead);
+#endif
+  /* Share NET2 socket pages (0x09400000..0x094d0000, skipping BT HCI1 0x09440000..0x09443000)
+   * with RADIO at 0x0b000000 so lwIP open_sockets_poll serves services/net directly. */
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.id == OPEN_RT && d.va >= 0x09400000u && d.va < 0x09400000u + NET_EXTENT &&
+        !(d.va >= 0x09440000u && d.va < 0x09443000u)) {
+      for (unsigned k = 0; k < d.pieces; k++) {
+        seL4_Word va = WAFFLE_NET2_RADIO_VA + (d.va - 0x09400000u) + ((seL4_Word)k << d.piece_bits);
+        map_shared(d.frame + k, &procs[RADIO].task, va, seL4_AllRights);
+      }
+    }
+  }
 }
 #endif
 #ifdef WAFFLE_BEAM

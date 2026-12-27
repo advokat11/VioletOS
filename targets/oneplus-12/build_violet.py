@@ -8,7 +8,8 @@
 касаний нет, кадр Display растягивается на панель (panel.rs). Проверенной загрузки
 (verify.c) здесь нет: образ запускается только через fastboot boot.
 """
-import argparse, hashlib, importlib.util, os, re, struct, subprocess, sys
+import argparse, hashlib, importlib.util, os, re, shutil, struct, subprocess, sys, tarfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -22,6 +23,127 @@ sys.path.insert(0, str(HERE))
 import build_sel4 as base
 from build_probe import pack_boot_v4
 ROOT_BYTES = 0x300000
+
+HOSTAP_SPEC = (
+    "wpa_supplicant-2.11",
+    "https://w1.fi/releases/wpa_supplicant-2.11.tar.gz",
+    "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a",
+)
+LWIP_SPEC = (
+    "lwip-STABLE-2_2_1_RELEASE",
+    "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/refs/tags/STABLE-2_2_1_RELEASE",
+    "ce0b7461c0ad9602c376f0bf07c5eb7253b48c7bf66f011c6bf3e2a96731c539",
+)
+
+
+def fetch_source(spec):
+    name, url, sha = spec
+    dest = B / name
+    if dest.is_dir():
+        return dest
+    dl = B / "downloads"
+    dl.mkdir(parents=True, exist_ok=True)
+    archive = dl / f"{name}.tar.gz"
+    if not archive.is_file() or hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+        print(f"Downloading {name}...")
+        urllib.request.urlretrieve(url, archive)
+        got = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if got != sha:
+            archive.unlink(missing_ok=True)
+            sys.exit(f"{name}: SHA-256 mismatch ({got} != {sha})")
+    with tarfile.open(archive, "r:gz") as tf:
+        tf.extractall(B)
+    if not dest.is_dir():
+        sys.exit(f"{name}: extracted directory missing at {dest}")
+    return dest
+
+
+def zig_musl_includes():
+    zig = shutil.which("zig")
+    if not zig:
+        sys.exit("zig is required for musl freestanding C headers")
+    inc = Path(zig).resolve().parent / "lib/libc/include"
+    arch_inc = inc / "aarch64-linux-musl"
+    gen_inc = inc / "generic-musl"
+    if not (arch_inc.is_dir() and gen_inc.is_dir()):
+        sys.exit(f"zig musl headers not found under {inc}")
+    return ["-isystem", str(arch_inc), "-isystem", str(gen_inc)]
+
+
+def build_radio_net_objects(out, common, run):
+    """Build BearSSL, waffle_rng.c, hostap (WPA2-PSK), and lwIP (TCP/UDP/DHCP/DNS) for RADIO."""
+    from build_tls import build as build_crypto
+    bearssl = B / "bearssl-0.6"
+    tls_objs = build_crypto(REPO, out, common)
+    hostap_root = fetch_source(HOSTAP_SPEC) / "src"
+    lwip_root = fetch_source(LWIP_SPEC) / "src"
+    musl = zig_musl_includes()
+    net_common = [*common, *musl]
+
+    rng_obj = out / "waffle_rng.o"
+    run([
+        *common,
+        "-I", bearssl / "inc",
+        "-I", REPO / "services/radio/freestanding",
+        f"-DWAFFLE_BUILD_EPOCH={int(time.time())}u",
+        "-c", HERE / "wlan/waffle_rng.c",
+        "-o", rng_obj,
+    ])
+
+    pure = REPO / "targets/moto-g-pure"
+    sup_mod = module("moto_supplicant_build", pure / "build_supplicant.py")
+    sup_dir = out / "waffle-wpa2"
+    sup_dir.mkdir(exist_ok=True)
+    sup_flags = [
+        *net_common,
+        "-I", hostap_root,
+        "-I", hostap_root / "utils",
+        "-Dos_snprintf=station_format_disabled",
+        "-Dbswap_16=__builtin_bswap16",
+        "-Dbswap_32=__builtin_bswap32",
+        "-Dbswap_64=__builtin_bswap64",
+        "-include", pure / "supplicant_port.h",
+        "-DCONFIG_NO_STDOUT_DEBUG",
+        "-DCONFIG_NO_RANDOM_POOL",
+        "-DCONFIG_CRYPTO_INTERNAL",
+        "-DCONFIG_NO_RC4",
+        "-DCONFIG_INTERNAL_AES",
+        "-DCONFIG_INTERNAL_SHA1",
+        "-DCONFIG_INTERNAL_SHA256",
+        "-DCONFIG_INTERNAL_MD5",
+        "-DCONFIG_NO_WPA_MSG",
+        "-DCONFIG_NO_WPA_TRACE",
+        "-DCONFIG_SAE",
+    ]
+    sup_sources = [hostap_root / (n + ".c") for n in sup_mod.FILES] + [
+        pure / "supplicant.c",
+        pure / "supplicant_os.c",
+    ]
+
+    ip_mod = module("moto_ip_build", pure / "build_ip.py")
+    ip_port = pure / "ip"
+    ip_dir = out / "waffle-lwip"
+    ip_dir.mkdir(exist_ok=True)
+    ip_flags = [
+        *net_common,
+        "-DMEM_ALIGNMENT=8",
+        "-I", ip_port,
+        "-I", lwip_root / "include",
+        "-I", lwip_root,
+    ]
+    ip_sources = ip_mod.sources(lwip_root, ip_port, ipv6=False, native_vpn=False)
+
+    def _compile(args):
+        flags, src, dest_dir = args
+        obj = dest_dir / (src.stem + ".o")
+        if not obj.is_file() or obj.stat().st_mtime_ns < src.stat().st_mtime_ns:
+            subprocess.run([str(x) for x in [*flags, "-c", src, "-o", obj]], cwd=out, check=True)
+        return obj
+
+    jobs = [(sup_flags, s, sup_dir) for s in sup_sources] + [(ip_flags, s, ip_dir) for s in ip_sources]
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        compiled = list(pool.map(_compile, jobs))
+    return [rng_obj, *compiled, *tls_objs]
 
 
 def module(name, path):
@@ -115,6 +237,7 @@ def main():
         )
         run([*common, "-c", out / "waffle_wlan_fw.S", "-o", out / "waffle_wlan_fw.o"])
         radio_objs.append(out / "waffle_wlan_fw.o")
+        radio_objs.extend(build_radio_net_objects(out, common, run))
     if not a.qemu:
         os.environ["VIOLET_WAFFLE_BEAM"] = "1"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",

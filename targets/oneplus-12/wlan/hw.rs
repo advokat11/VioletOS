@@ -25,10 +25,13 @@ pub const CONF_VA: usize = 0x0c01_6000; // PA 0x6010_0000 (1 page)
 pub const CMDDB_VA: usize = 0x0c02_0000; // PA 0x81c6_0000 (32 KiB RO = 8 pages)
 pub const DIAG_VA: usize = 0x0c02_8000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_7000
 pub const BT_DIAG_VA: usize = 0x0c02_9000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_5000
+pub const POWER_DIAG_RO_VA: usize = 0x0c02_a000; // 4 KiB RO from POWER (RTC epoch at word 10)
 pub const GCC_11E_VA: usize = 0x0c03_0000; // PA 0x0011_e000 (gcc_qupv3_wrap2_s6)
 pub const GCC_123_VA: usize = 0x0c03_1000; // PA 0x0012_3000 (gcc_qupv3_wrap2_core/m_ahb/s_ahb)
 pub const BT_UART_VA: usize = 0x0c03_2000; // PA 0x0089_8000 (QUPv3 SE14 GENI HS-UART)
 pub const TLMM_24_VA: usize = 0x0c03_4000; // PA 0x0f11_8000 (pins 24..27: CTS, RTS, TX, RX)
+pub const NET2_VA: usize = 0x0b00_0000; // NET2 shared socket pages with services/net (0x0940_0000)
+pub const NET2_EXTENT: u32 = 0x000d_0000;
 pub const BT_HCI_VA: usize = 0x0b04_0000; // 2 shared HCI1 pages with services/bluetooth (0x0944_0000)
 
 // 2 MiB-aligned large windows mapped into RADIO.
@@ -64,7 +67,45 @@ pub const OFF_HTT_PTRS: usize = 0x01c0_8000;
 pub const OFF_WBM_LINKS: usize = 0x01d0_0000;
 pub const OFF_WBM_RING: usize = 0x01d8_0000;
 pub const OFF_HTT_RINGS: usize = 0x01dc_0000;
-pub const OFF_HTT_BUFS: usize = 0x01e0_0000;
+pub const OFF_HTT_BUFS: usize = 0x01e0_0000; // 512 * 2048 = 0x0010_0000 (ends at 0x01f0_0000)
+
+// M7 Data Path SRNG rings & TX/MGMT buffers (0x01f0_0000..0x01f4_0000).
+pub const OFF_DP_PTRS: usize = 0x01f0_0000; // 8 shadow pointer slots x 64 B
+pub const OFF_DP_TCL1: usize = 0x01f0_1000; // 256 x 32 B = 8 KiB (SW2TCL1 ring 0)
+pub const OFF_DP_WBM0: usize = 0x01f0_5000; // 256 x 32 B = 8 KiB (WBM2SW0 TX completion)
+pub const OFF_DP_REO1: usize = 0x01f0_9000; // 256 x 32 B = 8 KiB (REO2SW1 RX dest)
+pub const OFF_DP_REO0: usize = 0x01f0_d000; // 128 x 32 B = 4 KiB (REO2SW0 RX exception)
+pub const OFF_DP_WBM3: usize = 0x01f0_f000; // 128 x 32 B = 4 KiB (WBM2SW3 RX err release)
+pub const OFF_DP_SW2WBM: usize = 0x01f1_1000; // 128 x 32 B = 4 KiB (SW2WBM release)
+pub const OFF_DP_REO_Q: usize = 0x01f1_4000; // 17 x 512 B = 8.5 KiB (128B-aligned REO queues)
+pub const OFF_MGMT_TX: usize = 0x01f1_8000; // 16 x 512 B = 8 KiB (mgmt TX DMA frames)
+pub const OFF_DP_TX_BUFS: usize = 0x01f2_0000; // 64 x 2048 B = 128 KiB (TX data buffers)
+pub const DP_TX_BUF_COUNT: usize = 64;
+pub const DP_TX_BUF_SIZE: usize = 2048;
+
+const _: () = assert!(OFF_DP_TX_BUFS + DP_TX_BUF_COUNT * DP_TX_BUF_SIZE <= DMA_BYTES);
+
+pub const BAR_WIN_UMAC: u32 = 0x00a0_0000;
+pub const BAR_WIN_CE: u32 = 0x01b8_0000;
+
+#[cfg(target_os = "none")]
+static mut CUR_BAR_WINDOW: u32 = u32::MAX;
+
+#[cfg(target_os = "none")]
+pub fn ensure_window(at: u32) {
+    unsafe {
+        if CUR_BAR_WINDOW != at {
+            wr32(BAR_VA + 0x310c, 0x4000_0000 | (at >> 19));
+            let _ = rd32(BAR_VA + 0x310c);
+            CUR_BAR_WINDOW = at;
+        }
+    }
+}
+
+#[cfg(target_os = "none")]
+pub fn reset_window_cache() {
+    unsafe { CUR_BAR_WINDOW = u32::MAX };
+}
 
 #[inline]
 pub fn dma_pa(off: usize) -> u64 {

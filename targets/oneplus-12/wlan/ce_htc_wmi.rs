@@ -1,37 +1,64 @@
-//! WCN7850 Copy Engine rings, UMAC WBM/REO setup, HTC, HTT RX rings, WMI ready,
-//! passive 2.4+5 GHz scan, beacon IE parser, and STA join command builders.
-//! Ported from targets/oneplus-12/violet_wlan.py (ath12k BSD-3-Clause-Clear).
+//! WCN7850 Copy Engine rings, UMAC WBM/REO/TCL setup, HTC, HTT RX/PEER_MAP,
+//! WMI ready, passive 2.4+5 GHz scan, exact Linux v6.12 ath12k STA join builders,
+//! and beacon/mgmt frame parser.
 
 #[cfg(target_os = "none")]
-use super::{hw::*, mhi::Mhi, qmi::{Qmi, QmiBuilder}};
+use super::{dp::DataPath, hw::*, mhi::Mhi, qmi::{Qmi, QmiBuilder}};
 
 pub const HTT_RX_START: u16 = 144;
 pub const HTT_RX_HEADER: u16 = 272;
 pub const HTT_RX_PAYLOAD: u16 = 400;
 
-// WMI command IDs (ath12k wmi.h, BSD-3-Clause-Clear).
+// Exact Linux v6.12 ath12k WMI command IDs (BSD-3-Clause-Clear).
 pub const WMI_INIT_CMDID: u32 = 0x0001;
 pub const WMI_START_SCAN_CMDID: u32 = 0x3001;
+pub const WMI_STOP_SCAN_CMDID: u32 = 0x3002;
 pub const WMI_SCAN_CHAN_LIST_CMDID: u32 = 0x3003;
 pub const WMI_PDEV_SET_HW_MODE_CMDID: u32 = 0x401e;
 pub const WMI_VDEV_CREATE_CMDID: u32 = 0x5001;
 pub const WMI_VDEV_START_CMDID: u32 = 0x5003;
 pub const WMI_VDEV_UP_CMDID: u32 = 0x5005;
-pub const WMI_VDEV_DOWN_CMDID: u32 = 0x5006;
-pub const WMI_VDEV_INSTALL_KEY_CMDID: u32 = 0x500b;
+pub const WMI_VDEV_STOP_CMDID: u32 = 0x5006;
+pub const WMI_VDEV_DOWN_CMDID: u32 = 0x5007;
+pub const WMI_VDEV_SET_PARAM_CMDID: u32 = 0x5008;
+pub const WMI_VDEV_INSTALL_KEY_CMDID: u32 = 0x5009;
 pub const WMI_PEER_CREATE_CMDID: u32 = 0x6001;
 pub const WMI_PEER_DELETE_CMDID: u32 = 0x6002;
-pub const WMI_PEER_ASSOC_CMDID: u32 = 0x6006;
-pub const WMI_MGMT_TX_CMDID: u32 = 0x7001;
+pub const WMI_PEER_SET_PARAM_CMDID: u32 = 0x6004;
+pub const WMI_PEER_ASSOC_CMDID: u32 = 0x6005;
+pub const WMI_PEER_REORDER_QUEUE_SETUP_CMDID: u32 = 0x6013;
+pub const WMI_MGMT_TX_CMDID: u32 = 0x7008;
 
-// WMI event IDs.
+// Exact Linux v6.12 ath12k WMI event IDs.
 pub const WMI_SERVICE_READY_EVENTID: u32 = 0x0001;
 pub const WMI_READY_EVENTID: u32 = 0x0002;
 pub const WMI_SCAN_EVENTID: u32 = 0x3001;
 pub const WMI_SERVICE_READY_EXT_EVENTID: u32 = 0x4009;
 pub const WMI_PDEV_SET_HW_MODE_RESP_EVENTID: u32 = 0x4010;
-pub const WMI_PDEV_HW_MODE_TRANSITION_EVENTID: u32 = 0x4011;
+pub const WMI_VDEV_START_RESP_EVENTID: u32 = 0x5001;
+pub const WMI_VDEV_STOPPED_EVENTID: u32 = 0x5002;
+pub const WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID: u32 = 0x5003;
+pub const WMI_PEER_DELETE_RESP_EVENTID: u32 = 0x6007;
 pub const WMI_MGMT_RX_EVENTID: u32 = 0x7001;
+pub const WMI_MGMT_TX_COMPLETION_EVENTID: u32 = 0x7006;
+
+// WMI parameters & flags.
+pub const WMI_VDEV_TYPE_STA: u32 = 2;
+pub const WMI_PEER_TYPE_BSS: u32 = 1;
+pub const WMI_VDEV_PARAM_TX_ENCAP_TYPE: u32 = 0x30;
+pub const WMI_VDEV_PARAM_RX_DECAP_TYPE: u32 = 0x5b;
+pub const WMI_HW_TXRX_ETHERNET: u32 = 2;
+pub const WMI_PEER_AUTHORIZE: u32 = 3;
+pub const WMI_PEER_AUTH: u32 = 0x0000_0001;
+pub const WMI_PEER_NEED_PTK_4_WAY: u32 = 0x0000_0004;
+pub const WMI_KEY_PAIRWISE: u32 = 0;
+pub const WMI_KEY_GROUP: u32 = 1;
+pub const WMI_CIPHER_AES_CCM: u32 = 4;
+
+// HTT T2H message types.
+pub const HTT_T2H_PEER_MAP: u8 = 0x03;
+pub const HTT_T2H_PEER_MAP2: u8 = 0x1e;
+pub const HTT_T2H_PEER_MAP3: u8 = 0x2b;
 
 pub const MAX_APS: usize = 64;
 
@@ -88,6 +115,17 @@ impl<'a> WmiBuilder<'a> {
         self.buf[self.len + 4..self.len + 4 + data.len()].copy_from_slice(data);
         self.len += 4 + data.len();
     }
+    pub fn tlv_aligned(&mut self, tag: u16, data: &[u8]) {
+        let aligned = (data.len() + 3) & !3;
+        let hdr = (u32::from(tag) << 16) | (aligned as u32 & 0xffff);
+        self.buf[self.len..self.len + 4].copy_from_slice(&hdr.to_le_bytes());
+        let dst = self.len + 4;
+        self.buf[dst..dst + data.len()].copy_from_slice(data);
+        for b in &mut self.buf[dst + data.len()..dst + aligned] {
+            *b = 0;
+        }
+        self.len = dst + aligned;
+    }
     pub fn tlv_words(&mut self, tag: u16, words: &[u32]) {
         let hdr = (u32::from(tag) << 16) | ((words.len() * 4) as u32 & 0xffff);
         self.buf[self.len..self.len + 4].copy_from_slice(&hdr.to_le_bytes());
@@ -120,8 +158,6 @@ pub fn wmi_tlv_find(body: &[u8], want_tag: u16) -> Option<&[u8]> {
 }
 
 /// Parse HTC credit update records (`HTC_RECORD_CREDITS = 1`) from a frame trailer.
-/// Supports both standard 4-byte ath12k entries `(ep, credits, pad, pad)` and
-/// compact 2-byte entries `(ep, credits)` while guarding against truncated records.
 pub fn parse_htc_credits(mut trailer: &[u8], want_ep: u8) -> u32 {
     if want_ep == 0 {
         return 0;
@@ -175,57 +211,163 @@ pub fn parse_beacon_frame(frame: &[u8], freq: u16, rssi: i16, snr: u16) -> Optio
     Some(rec)
 }
 
-// Pure-Rust STA join WMI command builders (ready for Milestone 4b / supplicant wiring).
-pub fn build_vdev_create(out: &mut [u8], vdev_id: u32, mac: [u8; 6]) -> usize {
-    let mac_lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let mac_hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+#[inline]
+fn mac_le32_pair(mac: [u8; 6]) -> (u32, u32) {
+    (
+        u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]),
+        u32::from_le_bytes([mac[4], mac[5], 0, 0]),
+    )
+}
+
+// ============================================================================
+// Exact Linux v6.12 ath12k WMI STA command builders
+// ============================================================================
+
+pub fn build_vdev_create(out: &mut [u8], vdev_id: u32, mac: [u8; 6], n_ant: u32) -> usize {
+    let (mac_lo, mac_hi) = mac_le32_pair(mac);
+    let mut bands = [0u8; 32];
+    for band in 0u32..2 {
+        let o = 16 * band as usize;
+        bands[o..o + 4].copy_from_slice(&((0x19bu32 << 16) | 12).to_le_bytes());
+        bands[o + 4..o + 8].copy_from_slice(&band.to_le_bytes());
+        bands[o + 8..o + 12].copy_from_slice(&n_ant.to_le_bytes());
+        bands[o + 12..o + 16].copy_from_slice(&n_ant.to_le_bytes());
+    }
     let mut b = WmiBuilder::new(out, WMI_VDEV_CREATE_CMDID);
-    b.tlv_words(0x56, &[vdev_id, 2, 0, mac_lo, mac_hi, 2, 0, 0, 0, 0, 0xff]);
+    b.tlv_words(0x56, &[vdev_id, WMI_VDEV_TYPE_STA, 0, mac_lo, mac_hi, 2, 0, 0, 0, 0, 0xff]);
+    b.tlv(0x12, &bands);
     b.finish()
 }
 
-pub fn build_vdev_start(out: &mut [u8], vdev_id: u32, freq: u32, ch_info: u32) -> usize {
+pub fn build_vdev_set_param(out: &mut [u8], vdev_id: u32, param_id: u32, value: u32) -> usize {
+    let mut b = WmiBuilder::new(out, WMI_VDEV_SET_PARAM_CMDID);
+    b.tlv_words(0x5f, &[vdev_id, param_id, value]);
+    b.finish()
+}
+
+pub fn build_vdev_start(out: &mut [u8], vdev_id: u32, freq: u32, ssid: &[u8]) -> usize {
+    let mut cmd = [0u32; 28]; // 112 B payload -> 116 B with TLV hdr
+    cmd[0] = vdev_id;
+    cmd[2] = 100; // beacon_interval
+    cmd[3] = 1;   // dtim_period
+    cmd[4] = 1 << 3; // WMI_VDEV_START_LDPC_RX_ENABLED
+    let take = ssid.len().min(32);
+    cmd[5] = take as u32;
+    let mut ssid_bytes = [0u8; 32];
+    ssid_bytes[..take].copy_from_slice(&ssid[..take]);
+    for k in 0..8 {
+        cmd[6 + k] = u32::from_le_bytes([
+            ssid_bytes[4 * k], ssid_bytes[4 * k + 1], ssid_bytes[4 * k + 2], ssid_bytes[4 * k + 3],
+        ]);
+    }
+    cmd[18] = 1; // preferred_tx_streams
+    cmd[19] = 1; // preferred_rx_streams
+    let ch_mode = if freq < 5000 { 1u32 /* MODE_11G */ } else { 0u32 /* MODE_11A */ };
     let mut b = WmiBuilder::new(out, WMI_VDEV_START_CMDID);
-    b.tlv_words(0x58, &[0, vdev_id, 0, 100, 2, 0, 0, 0]);
-    b.tlv_words(0x50, &[freq, freq, 0, ch_info, 0, 0]);
+    b.tlv_words(0x58, &cmd);
+    b.tlv_words(0x50, &[freq, freq, 0, ch_mode, 20 | (20 << 8), 20 << 8]);
+    b.tlv(0x12, &[]);
     b.finish()
 }
 
 pub fn build_vdev_up(out: &mut [u8], vdev_id: u32, assoc_id: u32, bssid: [u8; 6]) -> usize {
-    let lo = u32::from_le_bytes([bssid[0], bssid[1], bssid[2], bssid[3]]);
-    let hi = u32::from_le_bytes([bssid[4], bssid[5], 0, 0]);
+    let (lo, hi) = mac_le32_pair(bssid);
     let mut b = WmiBuilder::new(out, WMI_VDEV_UP_CMDID);
-    b.tlv_words(0x5a, &[vdev_id, assoc_id, lo, hi]);
+    // tag 0x5c, 32 B payload: vdev_id, aid, vdev_bssid(8), tx_vdev_bssid(8), nontx_idx, nontx_cnt
+    b.tlv_words(0x5c, &[vdev_id, assoc_id, lo, hi, 0, 0, 0, 0]);
+    b.finish()
+}
+
+pub fn build_vdev_stop(out: &mut [u8], vdev_id: u32) -> usize {
+    let mut b = WmiBuilder::new(out, WMI_VDEV_STOP_CMDID);
+    b.tlv_words(0x5d, &[vdev_id]);
     b.finish()
 }
 
 pub fn build_vdev_down(out: &mut [u8], vdev_id: u32) -> usize {
     let mut b = WmiBuilder::new(out, WMI_VDEV_DOWN_CMDID);
-    b.tlv_words(0x5b, &[vdev_id]);
+    b.tlv_words(0x5e, &[vdev_id]);
+    b.finish()
+}
+
+pub fn build_stop_scan(out: &mut [u8], vdev_id: u32) -> usize {
+    let mut b = WmiBuilder::new(out, WMI_STOP_SCAN_CMDID);
+    b.tlv_words(0x4e, &[0xa000, 1, 0, vdev_id, 0]);
     b.finish()
 }
 
 pub fn build_peer_create(out: &mut [u8], vdev_id: u32, mac: [u8; 6]) -> usize {
-    let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+    let (lo, hi) = mac_le32_pair(mac);
     let mut b = WmiBuilder::new(out, WMI_PEER_CREATE_CMDID);
-    b.tlv_words(0x63, &[vdev_id, lo, hi, 1 /* AP */]);
+    b.tlv_words(0x61, &[vdev_id, lo, hi, WMI_PEER_TYPE_BSS]);
     b.finish()
 }
 
 pub fn build_peer_delete(out: &mut [u8], vdev_id: u32, mac: [u8; 6]) -> usize {
-    let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+    let (lo, hi) = mac_le32_pair(mac);
     let mut b = WmiBuilder::new(out, WMI_PEER_DELETE_CMDID);
-    b.tlv_words(0x64, &[vdev_id, lo, hi]);
+    b.tlv_words(0x62, &[vdev_id, lo, hi]);
     b.finish()
 }
 
-pub fn build_peer_assoc(out: &mut [u8], vdev_id: u32, mac: [u8; 6], aid: u32, caps: u32) -> usize {
-    let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+pub fn build_peer_set_param(out: &mut [u8], vdev_id: u32, mac: [u8; 6], param_id: u32, value: u32) -> usize {
+    let (lo, hi) = mac_le32_pair(mac);
+    let mut b = WmiBuilder::new(out, WMI_PEER_SET_PARAM_CMDID);
+    b.tlv_words(0x64, &[vdev_id, lo, hi, param_id, value]);
+    b.finish()
+}
+
+pub fn build_peer_reorder_queue_setup(
+    out: &mut [u8],
+    vdev_id: u32,
+    mac: [u8; 6],
+    tid: u32,
+    qdesc_pa: u64,
+    ba_win_sz: u32,
+) -> usize {
+    let (lo, hi) = mac_le32_pair(mac);
+    let mut b = WmiBuilder::new(out, WMI_PEER_REORDER_QUEUE_SETUP_CMDID);
+    b.tlv_words(
+        0x227,
+        &[vdev_id, lo, hi, tid, qdesc_pa as u32, (qdesc_pa >> 32) as u32, tid, 1, ba_win_sz],
+    );
+    b.finish()
+}
+
+pub fn build_peer_assoc(
+    out: &mut [u8],
+    vdev_id: u32,
+    mac: [u8; 6],
+    aid: u32,
+    caps: u32,
+    freq: u32,
+    legacy_rates: &[u8],
+    open: bool,
+) -> usize {
+    let (lo, hi) = mac_le32_pair(mac);
+    let mut cmd = [0u32; 61]; // 244 B payload -> 248 B with TLV hdr
+    cmd[0] = lo;
+    cmd[1] = hi;
+    cmd[2] = vdev_id;
+    cmd[3] = 1; // peer_new_assoc
+    cmd[4] = aid;
+    cmd[5] = if open { WMI_PEER_AUTH } else { WMI_PEER_AUTH | WMI_PEER_NEED_PTK_4_WAY };
+    cmd[6] = caps;
+    cmd[7] = 10; // peer_listen_intval
+    cmd[12] = 1; // peer_nss = 1
+    cmd[14] = if freq < 5000 { 1 } else { 0 }; // MODE_11G / MODE_11A
+    cmd[17] = legacy_rates.len() as u32;
+    cmd[18] = 0; // num_peer_ht_rates
+
     let mut b = WmiBuilder::new(out, WMI_PEER_ASSOC_CMDID);
-    b.tlv_words(0x69, &[lo, hi, vdev_id, caps, 1, 0, aid]);
+    b.tlv_words(0x65, &cmd);
+    b.tlv_aligned(0x11, legacy_rates); // peer_legacy_rates
+    b.tlv(0x11, &[]); // peer_ht_rates
+    b.tlv_words(0x66, &[0u32; 5]); // WMI_TAG_VHT_RATE_SET (20 B payload)
+    b.tlv(0x12, &[]); // HE rate set
+    b.tlv(0x12, &[]); // MLO header
+    b.tlv(0x12, &[]); // EHT rate set
+    b.tlv(0x12, &[]); // ML partner links
     b.finish()
 }
 
@@ -234,22 +376,80 @@ pub fn build_vdev_install_key(
     vdev_id: u32,
     mac: [u8; 6],
     key_idx: u32,
+    key_flags: u32,
     cipher: u32,
+    rsc: &[u8],
     key: &[u8],
 ) -> usize {
-    let lo = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
-    let hi = u32::from_le_bytes([mac[4], mac[5], 0, 0]);
+    let (lo, hi) = mac_le32_pair(mac);
+    let mut rsc64 = [0u8; 8];
+    let take_rsc = rsc.len().min(8);
+    rsc64[..take_rsc].copy_from_slice(&rsc[..take_rsc]);
+    let mut cmd = [0u32; 25]; // 100 B payload -> 104 B with TLV hdr
+    cmd[0] = vdev_id;
+    cmd[1] = lo;
+    cmd[2] = hi;
+    cmd[3] = key_idx;
+    cmd[4] = key_flags;
+    cmd[5] = cipher;
+    cmd[6] = u32::from_le_bytes([rsc64[0], rsc64[1], rsc64[2], rsc64[3]]);
+    cmd[7] = u32::from_le_bytes([rsc64[4], rsc64[5], rsc64[6], rsc64[7]]);
+    cmd[20] = key.len() as u32;
     let mut b = WmiBuilder::new(out, WMI_VDEV_INSTALL_KEY_CMDID);
-    b.tlv_words(0x5e, &[vdev_id, lo, hi, key_idx, 0, cipher, key.len() as u32]);
-    b.tlv(0x11, key);
+    b.tlv_words(0x60, &cmd);
+    b.tlv_aligned(0x11, key);
     b.finish()
 }
 
-pub fn build_mgmt_tx(out: &mut [u8], vdev_id: u32, chan_freq: u32, frame: &[u8]) -> usize {
+pub fn build_mgmt_tx(
+    out: &mut [u8],
+    vdev_id: u32,
+    desc_id: u32,
+    chan_freq: u32,
+    frame_pa: u64,
+    frame: &[u8],
+) -> usize {
+    let prefix_len = frame.len().min(64);
     let mut b = WmiBuilder::new(out, WMI_MGMT_TX_CMDID);
-    b.tlv_words(0x74, &[vdev_id, chan_freq, 0, frame.len() as u32]);
-    b.tlv(0x11, frame);
+    b.tlv_words(
+        0x1a6,
+        &[
+            vdev_id,
+            desc_id,
+            chan_freq,
+            frame_pa as u32,
+            (frame_pa >> 32) as u32,
+            frame.len() as u32,
+            prefix_len as u32,
+            0, // tx_params_valid
+        ],
+    );
+    b.tlv_aligned(0x11, &frame[..prefix_len]);
     b.finish()
+}
+
+/// Parse an HTT T2H PEER_MAP/PEER_MAP2/PEER_MAP3 message into `(vdev_id, peer_id, ast_hash)`.
+pub fn parse_htt_peer_map(msg: &[u8]) -> Option<(u8, u16, u16)> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let kind = msg[0];
+    if !matches!(kind, HTT_T2H_PEER_MAP | HTT_T2H_PEER_MAP2 | HTT_T2H_PEER_MAP3) {
+        return None;
+    }
+    let info = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
+    let vdev_id = ((info >> 8) & 0xff) as u8;
+    let peer_id = ((info >> 16) & 0xffff) as u16;
+    let ast_hash = if kind == HTT_T2H_PEER_MAP3 && msg.len() >= 16 {
+        let info2 = u32::from_le_bytes([msg[12], msg[13], msg[14], msg[15]]);
+        (info2 & 0xffff) as u16
+    } else if kind == HTT_T2H_PEER_MAP2 && msg.len() >= 16 {
+        let info2 = u32::from_le_bytes([msg[12], msg[13], msg[14], msg[15]]);
+        (info2 & 0xffff) as u16
+    } else {
+        0
+    };
+    Some((vdev_id, peer_id, ast_hash))
 }
 
 #[cfg(target_os = "none")]
@@ -279,12 +479,22 @@ mod rt {
     static mut CTRL_QUEUE: [[u8; 256]; 4] = [[0u8; 256]; 4];
     static mut CTRL_LENS: [usize; 4] = [0; 4];
     static mut WMI_EVT_BUF: [u8; 2048] = [0u8; 2048];
+    static mut MGMT_RX_BUF: [u8; 1024] = [0u8; 1024];
     pub static mut AP_TABLE: [ApRecord; MAX_APS] = [ApRecord::empty(); MAX_APS];
 
-    fn window(at: u32) {
-        wr32(BAR_VA + 0x310c, 0x4000_0000 | (at >> 19));
-        let _ = rd32(BAR_VA + 0x310c);
+    pub type BeaconHook = fn(frame: &[u8], freq: u16, rssi: i16);
+    pub type MgmtHook = fn(frame: &[u8], freq: u16);
+
+    static mut BEACON_HOOK: Option<BeaconHook> = None;
+    static mut MGMT_HOOK: Option<MgmtHook> = None;
+
+    pub fn set_hooks(on_beacon: Option<BeaconHook>, on_mgmt: Option<MgmtHook>) {
+        unsafe {
+            BEACON_HOOK = on_beacon;
+            MGMT_HOOK = on_mgmt;
+        }
     }
+
     fn ce_regs(n: usize, down: usize) -> usize {
         BAR_VA + 0x80000 + 0x2000 * n + 0x1000 * down
     }
@@ -336,17 +546,28 @@ mod rt {
         credits_returned: u32,
         wmi_cmd_seq: u32,
         unit: u32,
+        mgmt_desc: u32,
         pub mac: [u8; 6],
         pub chains: u32,
         pub ap_count: usize,
         pub beacon_count: u32,
+        pub vdev_ready: bool,
+        pub scan_done: bool,
+        pub scan_started: bool,
+        pub vdev_start_resp: bool,
+        pub vdev_start_status: u32,
+        pub vdev_stopped: bool,
+        pub key_install_done: u32,
+        pub peer_deleted: bool,
+        pub peer_id: u16,
+        pub ast_hash: u16,
+        pub dp: DataPath,
         got_evt: bool,
         evt_id: u32,
         evt_len: usize,
         evt_trace_cnt: u32,
         got_htt: bool,
         htt_ans: u32,
-        scan_done: bool,
     }
 
     impl Wmi {
@@ -369,24 +590,36 @@ mod rt {
                 credits_returned: 0,
                 wmi_cmd_seq: 0,
                 unit: 0,
+                mgmt_desc: 0,
                 mac: [0x02, 0x56, 0x4f, 0x53, 0x00, 0x01],
                 chains: 3,
                 ap_count: 0,
                 beacon_count: 0,
+                vdev_ready: false,
+                scan_done: false,
+                scan_started: false,
+                vdev_start_resp: false,
+                vdev_start_status: 0,
+                vdev_stopped: false,
+                key_install_done: 0,
+                peer_deleted: false,
+                peer_id: 0,
+                ast_hash: 0,
+                dp: DataPath::new(),
                 got_evt: false,
                 evt_id: 0,
                 evt_len: 0,
                 evt_trace_cnt: 0,
                 got_htt: false,
                 htt_ans: 0,
-                scan_done: false,
             }
         }
 
         fn init_rings(&mut self) {
+            reset_window_cache();
             wr32(BAR_VA + 0x3004, 1);
-            // UMAC WBM descriptors & REO timers (prevents FW crash on WMI init).
-            window(0x00a0_0000);
+            // UMAC WBM descriptors, REO timers, and M7 Data Path SRNG rings.
+            ensure_window(BAR_WIN_UMAC);
             const COUNT: usize = 4096;
             dma_zero(OFF_WBM_LINKS, 128 * COUNT);
             for i in 0..COUNT {
@@ -413,11 +646,12 @@ mod rt {
             wr32(reo + 0xb0c, 100_000);
             wr32(reo + 0xb10, 100_000);
             wr32(reo + 0xb14, 40_000);
-            wr32(reo + 0x0c, 0x4321_4321);
-            wr32(reo + 0x10, 0x4321_4321);
+
+            // Initialize DP SRNG rings + TCL Bank 0 + REO hash map (all -> REO2SW1).
+            self.dp.init_umac_rings();
 
             // Copy Engine rings.
-            window(0x01b8_0000);
+            ensure_window(BAR_WIN_CE);
             dma_zero(OFF_CE_MEM, 0x1_0000);
             let mut free = OFF_CE_MEM + 0x1_0000;
             for (i, &n) in [0usize, 3, 4, 1, 2].iter().enumerate() {
@@ -425,7 +659,6 @@ mod rt {
                 self.buf_off[n] = free;
                 free += CE_SIZE * CE_DEPTH;
             }
-            // Zero all CE RX buffers before posting descriptors.
             dma_zero(self.buf_off[1], CE_SIZE * CE_DEPTH);
             dma_zero(self.buf_off[2], CE_SIZE * CE_DEPTH);
 
@@ -454,6 +687,7 @@ mod rt {
             if data.len() > CE_SIZE {
                 return Err(0x401);
             }
+            ensure_window(BAR_WIN_CE);
             let i = self.head[n];
             let t0 = counter();
             let timeout = freq() * 3;
@@ -478,12 +712,13 @@ mod rt {
             Ok(())
         }
 
-        fn ce_poll(&mut self, qmi: &mut Qmi, mhi: &mut Mhi) -> Result<(), u32> {
+        pub fn ce_poll(&mut self, qmi: &mut Qmi, mhi: &mut Mhi) -> Result<(), u32> {
             let _ = qmi.turn(mhi);
             let rx = unsafe { &mut *core::ptr::addr_of_mut!(CE_FRAME_BUF) };
             for &n in &[1usize, 2] {
                 let now = (dma_rd32(OFF_CE_MEM + 4 * (32 + n)) / 4) as usize;
                 if self.tail[n] != now {
+                    ensure_window(BAR_WIN_CE);
                     let i = self.tail[n];
                     let size = (dma_rd32(self.at_off[n] + 0x800 + 16 * i) >> 16) as usize;
                     if size == 0 || size > CE_SIZE {
@@ -538,45 +773,72 @@ mod rt {
                 }
                 self.ctrl_head = self.ctrl_head.wrapping_add(1);
             } else if ep == self.htt_ep && self.htt_ep != 0 && body.len() >= 4 {
+                if let Some((_vdev, pid, hash)) = parse_htt_peer_map(body) {
+                    self.peer_id = pid;
+                    self.ast_hash = hash;
+                }
                 self.got_htt = true;
                 self.htt_ans = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
             } else if ep == self.wmi_ep && self.wmi_ep != 0 && body.len() >= 4 {
                 let id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) & 0xff_ffff;
                 let payload = &body[4..];
-                if id == WMI_SCAN_EVENTID {
-                    if let Some(v) = wmi_tlv_find(payload, 0x24) {
-                        if v.len() >= 8 {
-                            let kind = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
-                            let reason = u32::from_le_bytes([v[4], v[5], v[6], v[7]]);
-                            diag(101, (kind << 16) | (reason & 0xffff));
-                            if kind & 0x42 != 0 {
-                                self.scan_done = true;
+                match id {
+                    WMI_SCAN_EVENTID => {
+                        if let Some(v) = wmi_tlv_find(payload, 0x24) {
+                            if v.len() >= 8 {
+                                let kind = u32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+                                let reason = u32::from_le_bytes([v[4], v[5], v[6], v[7]]);
+                                diag(101, (kind << 16) | (reason & 0xffff));
+                                if kind & 0x01 != 0 {
+                                    self.scan_started = true;
+                                }
+                                if kind & 0x42 != 0 {
+                                    self.scan_done = true;
+                                }
                             }
                         }
                     }
-                } else if id == WMI_MGMT_RX_EVENTID {
-                    diag(103, diag_rd(103).wrapping_add(1));
-                    self.record_beacon(payload);
-                } else {
-                    diag(100, id);
-                    let idx = self.evt_trace_cnt as usize;
-                    if idx < 16 {
-                        diag(256 + idx, id);
+                    WMI_MGMT_RX_EVENTID => {
+                        diag(103, diag_rd(103).wrapping_add(1));
+                        self.handle_mgmt_rx(payload);
                     }
-                    self.evt_trace_cnt = self.evt_trace_cnt.wrapping_add(1);
-                    diag(119, self.evt_trace_cnt);
-                    let take = payload.len().min(2048);
-                    unsafe {
-                        WMI_EVT_BUF[..take].copy_from_slice(&payload[..take]);
+                    WMI_MGMT_TX_COMPLETION_EVENTID => {}
+                    WMI_VDEV_START_RESP_EVENTID => {
+                        self.vdev_start_resp = true;
+                        self.vdev_start_status = wmi_tlv_find(payload, 0x28)
+                            .and_then(|t| (t.len() >= 12).then(|| u32::from_le_bytes([t[8], t[9], t[10], t[11]])))
+                            .unwrap_or(0);
                     }
-                    self.evt_id = id;
-                    self.evt_len = take;
-                    self.got_evt = true;
+                    WMI_VDEV_STOPPED_EVENTID => {
+                        self.vdev_stopped = true;
+                    }
+                    WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID => {
+                        self.key_install_done = self.key_install_done.wrapping_add(1);
+                    }
+                    WMI_PEER_DELETE_RESP_EVENTID => {
+                        self.peer_deleted = true;
+                    }
+                    _ => {
+                        diag(100, id);
+                        let idx = self.evt_trace_cnt as usize;
+                        if idx < 16 {
+                            diag(256 + idx, id);
+                        }
+                        self.evt_trace_cnt = self.evt_trace_cnt.wrapping_add(1);
+                        diag(119, self.evt_trace_cnt);
+                        let take = payload.len().min(2048);
+                        unsafe {
+                            WMI_EVT_BUF[..take].copy_from_slice(&payload[..take]);
+                        }
+                        self.evt_id = id;
+                        self.evt_len = take;
+                        self.got_evt = true;
+                    }
                 }
             }
         }
 
-        fn record_beacon(&mut self, payload: &[u8]) {
+        fn handle_mgmt_rx(&mut self, payload: &[u8]) {
             let (Some(h), Some(frame)) = (wmi_tlv_find(payload, 0x2c), wmi_tlv_find(payload, 0x11)) else {
                 return;
             };
@@ -584,25 +846,41 @@ mod rt {
                 return;
             }
             let word = |i: usize| u32::from_le_bytes([h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]]);
-            let flen = (word(4) as usize).min(frame.len());
+            let flen = (word(4) as usize).min(frame.len()).min(1024);
+            if flen == 0 {
+                return;
+            }
             let freq = word(16) as u16;
             let rssi = (word(11) as i32) as i16;
             let snr = word(1) as u16;
-            let Some(ap) = parse_beacon_frame(&frame[..flen], freq, rssi, snr) else {
-                return;
-            };
-            self.beacon_count = self.beacon_count.saturating_add(1);
-            unsafe {
-                for i in 0..self.ap_count {
-                    if AP_TABLE[i].bssid == ap.bssid {
-                        AP_TABLE[i] = ap;
-                        return;
+            let ftype = frame[0];
+            if ftype == 0x80 || ftype == 0x50 {
+                if let Some(ap) = parse_beacon_frame(&frame[..flen], freq, rssi, snr) {
+                    self.beacon_count = self.beacon_count.saturating_add(1);
+                    unsafe {
+                        let mut updated = false;
+                        for i in 0..self.ap_count {
+                            if AP_TABLE[i].bssid == ap.bssid {
+                                AP_TABLE[i] = ap;
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if !updated && self.ap_count < MAX_APS {
+                            AP_TABLE[self.ap_count] = ap;
+                            self.ap_count += 1;
+                        }
                     }
                 }
-                if self.ap_count < MAX_APS {
-                    AP_TABLE[self.ap_count] = ap;
-                    self.ap_count += 1;
+                if let Some(cb) = unsafe { BEACON_HOOK } {
+                    let tmp = unsafe { &mut *core::ptr::addr_of_mut!(MGMT_RX_BUF) };
+                    tmp[..flen].copy_from_slice(&frame[..flen]);
+                    cb(&tmp[..flen], freq, rssi);
                 }
+            } else if let Some(cb) = unsafe { MGMT_HOOK } {
+                let tmp = unsafe { &mut *core::ptr::addr_of_mut!(MGMT_RX_BUF) };
+                tmp[..flen].copy_from_slice(&frame[..flen]);
+                cb(&tmp[..flen], freq);
             }
         }
 
@@ -700,8 +978,23 @@ mod rt {
             Ok(())
         }
 
+        pub fn try_wmi_cmd(&mut self, data: &[u8]) -> bool {
+            let need = ((data.len() + 8) + self.unit.max(1) as usize - 1) / self.unit.max(1) as usize;
+            if (self.credits as usize) < need {
+                return false;
+            }
+            if self.htc_frame(self.wmi_ep, data, 1).is_ok() {
+                self.credits -= need as u32;
+                self.wmi_cmd_seq = self.wmi_cmd_seq.wrapping_add(1);
+                diag(109, self.wmi_cmd_seq);
+                true
+            } else {
+                false
+            }
+        }
+
         fn wmi_cmd(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, data: &[u8]) -> Result<(), u32> {
-            let need = ((data.len() + 8) + self.unit as usize - 1) / self.unit.max(1) as usize;
+            let need = ((data.len() + 8) + self.unit.max(1) as usize - 1) / self.unit.max(1) as usize;
             self.wmi_cmd_seq = self.wmi_cmd_seq.wrapping_add(1);
             diag(109, self.wmi_cmd_seq);
             diag(108, (self.credits << 16) | (need as u32 & 0xffff));
@@ -710,13 +1003,11 @@ mod rt {
             while (self.credits as usize) < need {
                 self.ce_poll(qmi, mhi)?;
                 if mhi.ee() == 3 {
-                    diag(108, (self.credits << 16) | (need as u32 & 0xffff));
                     diag(110, dma_rd32(OFF_CE_MEM + 12));
                     diag(111, dma_rd32(OFF_CE_MEM + 4 * 34));
                     return Err(0x433);
                 }
                 if counter().wrapping_sub(t0) > timeout {
-                    diag(108, (self.credits << 16) | (need as u32 & 0xffff));
                     diag(110, dma_rd32(OFF_CE_MEM + 12));
                     diag(111, dma_rd32(OFF_CE_MEM + 4 * 34));
                     return Err(0x430);
@@ -726,16 +1017,15 @@ mod rt {
             self.htc_frame(self.wmi_ep, data, 1)
         }
 
-        /// Configure CE pipes via QMI (0x2F, 0x23, 0x22), bring up HTC, WMI, and HTT RX rings.
+        /// Configure CE pipes via QMI (0x2F, 0x23, 0x22), bring up HTC, WMI,
+        /// HTT RX rings, DP SRNG rings, and STA vdev 0 (Ethernet encap/decap).
         pub fn init(&mut self, qmi: &mut Qmi, mhi: &mut Mhi) -> Result<u32, u32> {
             let msg = unsafe { &mut *core::ptr::addr_of_mut!(QMI_CFG_BUF) };
-            // 0x2F log
             let mut b = QmiBuilder::new(msg, qmi.next_txn(), 0x2f);
             b.u8(0x10, 1);
             let n = b.finish();
             qmi.ask(mhi, &msg[..n], false)?;
 
-            // 0x23 pipe config
             let mut eng = [0u8; 1 + 9 * 20];
             eng[0] = ENGINES.len() as u8;
             for (i, &(a, b0, c, d, e)) in ENGINES.iter().enumerate() {
@@ -759,14 +1049,12 @@ mod rt {
             let n = b.finish();
             qmi.ask(mhi, &msg[..n], false)?;
 
-            // 0x22 mode = mission (0)
             let mut b = QmiBuilder::new(msg, qmi.next_txn(), 0x22);
             b.u32(1, 0);
             b.u8(0x10, 0);
             let n = b.finish();
             qmi.ask(mhi, &msg[..n], false)?;
 
-            // Start CE rings + HTC handshake.
             self.pipe_of[0] = 0;
             self.init_rings();
             let mut ctrl = [0u8; 256];
@@ -795,7 +1083,6 @@ mod rt {
             }
             self.htc_frame(0, &db, 0)?;
 
-            // WMI_SERVICE_READY (1) + EXT (0x4009)
             let len = self.wait_evt(qmi, mhi, WMI_SERVICE_READY_EVENTID, 10)?;
             let mut chains = 3u32;
             unsafe {
@@ -811,7 +1098,6 @@ mod rt {
             self.chains = chains;
             let _ = self.wait_evt(qmi, mhi, WMI_SERVICE_READY_EXT_EVENTID, 10)?;
 
-            // WMI_INIT (1)
             let head = [
                 4, 16, 3, 3, 2, 32, 16, chains, chains, 100, 100, 100, 40, 1, 4, 3, 3, 8, 0, 0, 0,
                 1024, 0, 0, 0, 0, 0, 2, 0x400, 10, 1, 8, 2, 0x20, 0x16,
@@ -874,7 +1160,7 @@ mod rt {
                 return Err(0x454);
             }
 
-            // HTT version & 4 RX rings
+            // HTT version & 4 RX rings (paced CE4 writes to avoid cmnos assert).
             self.got_htt = false;
             self.htc_frame(self.htt_ep, &0u32.to_le_bytes(), 0)?;
             let t0 = counter();
@@ -888,7 +1174,6 @@ mod rt {
             self.htt_ver = self.htt_ans;
             diag(5, self.htt_ver);
 
-            // Zero HTT RX rings + RX buffers + pointers before posting!
             dma_zero(OFF_HTT_RINGS, 0x4_0000);
             dma_zero(OFF_HTT_BUFS, 512 * 2048);
             for i in 0..512usize {
@@ -897,6 +1182,7 @@ mod rt {
             }
             dma_zero(OFF_HTT_PTRS, 64);
             dma_wr32(OFF_HTT_PTRS, 4 * 511);
+            self.dp.set_rx_refill_hp(511);
             let rings = [
                 (5u32, 2u32, 0u32, OFF_HTT_RINGS, 512u32, 4u32),
                 (0, 1, 1, OFF_HTT_RINGS + 0x10000, 1024, 4),
@@ -952,32 +1238,10 @@ mod rt {
             if mhi.ee() == 3 {
                 return Err(0x455);
             }
-            Ok(self.htt_ver)
-        }
 
-        /// Start passive 2.4 + 5 GHz scan and collect beacons into `AP_TABLE`.
-        pub fn scan(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, secs: u64) -> Result<(usize, u32), u32> {
-            diag(107, self.credits);
-            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            // Create STA vdev 0 once and configure Ethernet TX encap / RX decap.
             let n_ant = self.chains.count_ones().max(1);
-            let mac_lo = u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]);
-            let mac_hi = u32::from_le_bytes([self.mac[4], self.mac[5], 0, 0]);
-            let mut bands = [0u8; 32];
-            for band in 0u32..2 {
-                let o = 16 * band as usize;
-                bands[o..o + 4].copy_from_slice(&((0x19bu32 << 16) | 12).to_le_bytes());
-                bands[o + 4..o + 8].copy_from_slice(&band.to_le_bytes());
-                bands[o + 8..o + 12].copy_from_slice(&n_ant.to_le_bytes());
-                bands[o + 12..o + 16].copy_from_slice(&n_ant.to_le_bytes());
-            }
-            let mut wb = WmiBuilder::new(cmd, WMI_VDEV_CREATE_CMDID);
-            wb.tlv_words(0x56, &[0, 2, 0, mac_lo, mac_hi, 2, 0, 0, 0, 0, 0xff]);
-            wb.tlv(0x12, &bands);
-            let wn = wb.finish();
-            diag(304, self.chains);
-            diag(305, dma_rd32(OFF_CE_MEM + 12));
-            diag(306, dma_rd32(OFF_CE_MEM + 16));
-            diag(307, rd32(BAR_VA + 0x48));
+            let wn = build_vdev_create(cmd, 0, self.mac, n_ant);
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
             self.drain_credits(qmi, mhi, self.total, 500)?;
             self.poll_ms(qmi, mhi, 50)?;
@@ -986,6 +1250,32 @@ mod rt {
                 return Err(0x434);
             }
 
+            let wn = build_vdev_set_param(cmd, 0, WMI_VDEV_PARAM_TX_ENCAP_TYPE, WMI_HW_TXRX_ETHERNET);
+            self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
+            self.drain_credits(qmi, mhi, self.total, 300)?;
+            self.poll_ms(qmi, mhi, 20)?;
+            if mhi.ee() == 3 {
+                return Err(0x456);
+            }
+
+            let wn = build_vdev_set_param(cmd, 0, WMI_VDEV_PARAM_RX_DECAP_TYPE, WMI_HW_TXRX_ETHERNET);
+            self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
+            self.drain_credits(qmi, mhi, self.total, 300)?;
+            self.poll_ms(qmi, mhi, 20)?;
+            if mhi.ee() == 3 {
+                return Err(0x457);
+            }
+
+            self.vdev_ready = true;
+            self.dp.ready_bits |= 1 << 7; // VDEV0 ready
+            diag(140, self.dp.ready_bits);
+            Ok(self.htt_ver)
+        }
+
+        pub fn start_scan_async(&mut self) -> bool {
+            if !self.vdev_ready {
+                return false;
+            }
             const NCH: usize = 38;
             let mut chans = [0u32; NCH];
             let mut ci = 0usize;
@@ -1003,6 +1293,54 @@ mod rt {
                     ch_tlvs[o + 4 * k..o + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
                 }
             }
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let mut wb = WmiBuilder::new(cmd, WMI_SCAN_CHAN_LIST_CMDID);
+            wb.tlv_words(0x4f, &[NCH as u32, 0, 0]);
+            wb.tlv(0x12, ch_tlvs);
+            let wn = wb.finish();
+            if !self.try_wmi_cmd(&cmd[..wn]) {
+                return false;
+            }
+            let mut head = [0u32; 39];
+            let h0 = [
+                0xa000, 1, 0, 1, 0x1f | 0x40, 50, 150, 50, 500, 0, 0, 0, 20000, 5, 0x11, 0,
+                NCH as u32, 1, 0, 0, 0,
+            ];
+            head[..21].copy_from_slice(&h0);
+            head[36] = 40;
+            head[37] = 30;
+            let mut wb = WmiBuilder::new(cmd, WMI_START_SCAN_CMDID);
+            wb.tlv_words(0x4d, &head);
+            wb.tlv_words(0x10, &chans);
+            wb.tlv(0x13, &[]);
+            wb.tlv(0x13, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+            wb.tlv(0x11, &[]);
+            let wn = wb.finish();
+            self.scan_done = false;
+            self.scan_started = false;
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        /// Blocking initial passive scan during boot bring-up (populates `AP_TABLE` and `BEACON_HOOK`).
+        pub fn scan(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, secs: u64) -> Result<(usize, u32), u32> {
+            const NCH: usize = 38;
+            let mut chans = [0u32; NCH];
+            let mut ci = 0usize;
+            for i in 0..13 { chans[ci] = 2412 + 5 * i; ci += 1; }
+            for i in 0..8 { chans[ci] = 5180 + 20 * i; ci += 1; }
+            for i in 0..12 { chans[ci] = 5500 + 20 * i; ci += 1; }
+            for i in 0..5 { chans[ci] = 5745 + 20 * i; ci += 1; }
+
+            let ch_tlvs = unsafe { &mut *core::ptr::addr_of_mut!(CH_TLV_BUF) };
+            for (i, &c) in chans.iter().enumerate() {
+                let o = i * 28;
+                let flags = (1 << 7) | (1 << 11) | if c < 5000 { 5 } else { 4 };
+                let words = [(0x50u32 << 16) | 24, c, c, 0, flags, (20 << 8) | (20 << 16), 0];
+                for (k, &w) in words.iter().enumerate() {
+                    ch_tlvs[o + 4 * k..o + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
             let mut wb = WmiBuilder::new(cmd, WMI_SCAN_CHAN_LIST_CMDID);
             wb.tlv_words(0x4f, &[NCH as u32, 0, 0]);
             wb.tlv(0x12, ch_tlvs);
@@ -1031,6 +1369,7 @@ mod rt {
             wb.tlv(0x11, &[]);
             let wn = wb.finish();
             self.scan_done = false;
+            self.scan_started = false;
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
             self.drain_credits(qmi, mhi, self.total, 500)?;
             self.poll_ms(qmi, mhi, 50)?;
@@ -1051,8 +1390,109 @@ mod rt {
             }
             Ok((self.ap_count, self.beacon_count))
         }
+
+        pub fn cmd_stop_scan(&mut self) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_stop_scan(cmd, 0);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_vdev_start(&mut self, freq: u32, ssid: &[u8]) -> bool {
+            self.vdev_start_resp = false;
+            self.vdev_start_status = 0;
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_vdev_start(cmd, 0, freq, ssid);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_peer_create(&mut self, bssid: [u8; 6]) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_peer_create(cmd, 0, bssid);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_reo_setup(&mut self, bssid: [u8; 6], tid: u8, ba_win_sz: u32, wpa_pn: bool) -> bool {
+            let pa = self.dp.prepare_reo_qdesc(tid, ba_win_sz, wpa_pn);
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_peer_reorder_queue_setup(cmd, 0, bssid, u32::from(tid), pa, ba_win_sz);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_mgmt_tx(&mut self, freq: u32, frame: &[u8]) -> bool {
+            if frame.is_empty() || frame.len() > 512 {
+                return false;
+            }
+            let slot = (self.mgmt_desc & 15) as usize;
+            let off = OFF_MGMT_TX + slot * 512;
+            dma_write(off, frame);
+            let desc_id = self.mgmt_desc;
+            self.mgmt_desc = self.mgmt_desc.wrapping_add(1) & 15;
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_mgmt_tx(cmd, 0, desc_id, freq, dma_pa(off), frame);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_peer_assoc(
+            &mut self,
+            bssid: [u8; 6],
+            aid: u32,
+            caps: u32,
+            freq: u32,
+            rates: &[u8],
+            open: bool,
+        ) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_peer_assoc(cmd, 0, bssid, aid, caps, freq, rates, open);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_vdev_up(&mut self, aid: u32, bssid: [u8; 6]) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_vdev_up(cmd, 0, aid, bssid);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_install_key(
+            &mut self,
+            bssid: [u8; 6],
+            pair: bool,
+            idx: u32,
+            rsc: &[u8],
+            key: &[u8],
+        ) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let flags = if pair { WMI_KEY_PAIRWISE } else { WMI_KEY_GROUP };
+            let wn = build_vdev_install_key(cmd, 0, bssid, idx, flags, WMI_CIPHER_AES_CCM, rsc, key);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_peer_authorize(&mut self, bssid: [u8; 6]) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_peer_set_param(cmd, 0, bssid, WMI_PEER_AUTHORIZE, 1);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_vdev_down(&mut self) -> bool {
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_vdev_down(cmd, 0);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_peer_delete(&mut self, bssid: [u8; 6]) -> bool {
+            self.peer_deleted = false;
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_peer_delete(cmd, 0, bssid);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
+
+        pub fn cmd_vdev_stop(&mut self) -> bool {
+            self.vdev_stopped = false;
+            let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
+            let wn = build_vdev_stop(cmd, 0);
+            self.try_wmi_cmd(&cmd[..wn])
+        }
     }
 }
 
 #[cfg(target_os = "none")]
-pub use rt::{Wmi, AP_TABLE};
+pub use rt::{set_hooks, Wmi, AP_TABLE};
