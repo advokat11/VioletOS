@@ -18,6 +18,10 @@ static inline seL4_Word board_pa(seL4_Word pa) {
 #if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
     if(pa==0x00139000 || (pa>=0x0a600000 && pa<0x0a700000)) return pa; // GCC's USB page, the USB controller
 #endif
+#ifdef WAFFLE_POWER
+    if((pa>=0x0c228000 && pa<0x0c22b000) || (pa>=0x0c400000 && pa<0x0c900000) ||
+       (pa>=0x17d91000 && pa<0x17d95000)) return pa; // TSENS v2, SPMI v7, EPSS
+#endif
     if(pa>=WAFFLE_DMA_PA && pa<WAFFLE_DMA_PA+WAFFLE_DMA_BYTES) return pa;
     if(pa>=WAFFLE_PANEL && pa<WAFFLE_PANEL+WAFFLE_PANEL_BYTES) return WAFFLE_PANEL_PA+(pa-WAFFLE_PANEL);
     if(pa<0x40000000)

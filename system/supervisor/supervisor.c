@@ -1123,12 +1123,30 @@ static struct device_page devices[] = {
     {USB_DIAG, 0x00139000, 0x0a639000, 0},
     {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
 #endif
+#ifdef WAFFLE_POWER
+    // OnePlus 12: TSENS0..2 TM, SPMI v7 core/cnfg/obsrvr/chnls (targets/oneplus-12/power.rs).
+    {POWER, 0x0c228000, 0x09010000, 0}, {POWER, 0x0c229000, 0x09011000, 0},
+    {POWER, 0x0c22a000, 0x09012000, 0},
+    {POWER, 0x0c400000, 0x09020000, 0}, {POWER, 0x0c402000, 0x09021000, 0},
+    {POWER, 0x0c42d000, 0x09023000, 0},
+    {POWER, 0x0c440000, 0x09030000, 0}, {POWER, 0x0c441000, 0x09031000, 0},
+    {POWER, 0x0c442000, 0x09032000, 0}, {POWER, 0x0c443000, 0x09033000, 0},
+    {POWER, 0x0c444000, 0x09034000, 0}, {POWER, 0x0c445000, 0x09035000, 0},
+    {POWER, 0x0c446000, 0x09036000, 0}, {POWER, 0x0c447000, 0x09037000, 0},
+    {POWER, 0x0c500000, 0x09400000, 0, 20}, {POWER, 0x0c600000, 0x09500000, 0, 20},
+    {POWER, 0x0c700000, 0x09600000, 0, 20}, {POWER, 0x0c800000, 0x09700000, 0, 20},
+#endif
 #ifdef WAFFLE_TOUCH
     // OnePlus 12: the touch controller's pins, a TLMM page each: MISO, MOSI,
     // clock, chip select, interrupt (targets/oneplus-12/touch.rs).
     {TOUCH, 0x0f130000, 0x09010000, 0},   {TOUCH, 0x0f131000, 0x09011000, 0},
     {TOUCH, 0x0f132000, 0x09012000, 0},   {TOUCH, 0x0f133000, 0x09013000, 0},
     {TOUCH, 0x0f1a2000, 0x09014000, 0},
+#endif
+#ifdef WAFFLE_POWER
+    // OnePlus 12: EPSS CPUfreq domains 0..3 (strictly above TLMM 0x0f1a2000).
+    {POWER, 0x17d91000, 0x09040000, 0}, {POWER, 0x17d92000, 0x09041000, 0},
+    {POWER, 0x17d93000, 0x09042000, 0}, {POWER, 0x17d94000, 0x09043000, 0},
 #endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
@@ -2279,18 +2297,18 @@ static void wire(void) {
 #if VM_AARCH64
     device_attrs = devices[i].pa >= 0x40000000 ? seL4_ARM_PageCacheable : 0;
 #endif
-    // A 64 KiB frame waits unmapped (made at one spare address here) for its process.
+    // A 64 KiB / 1 MiB frame waits unmapped (made at an aligned spare address here) for its process.
     device(0, devices[i].pa,
-           bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
+           bits >= 20 ? 0x0d000000 : bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
 #if VM_AARCH64
     devices[i].frame = WINDOW_FIRST;
     devices[i].pieces = WINDOW_COUNT;
     devices[i].piece_bits = window_bits;
-    if (bits == 16)
+    if (bits >= 16)
       for (unsigned k = 0; k < devices[i].pieces; k++) check(seL4_ARM_Page_Unmap(devices[i].frame + k));
 #else
     devices[i].frame = next_slot - 1;
-    if (bits == 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
+    if (bits >= 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
 #endif
   }
 #if VM_AARCH64
@@ -2579,6 +2597,9 @@ static void wire(void) {
   waffle_usb_irq();
   waffle_diag_init();
 #endif
+#ifdef WAFFLE_POWER
+  waffle_power_diag_init();
+#endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page
     // (services/camera/process.rs): its requests and Camera's state. The
@@ -2671,6 +2692,11 @@ static void wire(void) {
               d.pa == 0x49121000 || d.pa == 0x49124000 ||
               (d.pa >= 0x49140000 && d.pa <= 0x49180000) ||
               d.pa == 0x491a0000;
+#ifdef WAFFLE_POWER
+    if (d.pa == 0x0c228000 || d.pa == 0x0c229000 || d.pa == 0x0c22a000 ||
+        d.pa == 0x0c400000 || d.pa == 0x0c402000 || d.pa == 0x0c42d000)
+      ro = true;
+#endif
     seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;

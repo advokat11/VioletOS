@@ -10,9 +10,11 @@ enum {
   WAFFLE_USB_SLOT_IRQ = 2,
   WAFFLE_USB_SLOT_NOTE = 3,
   WAFFLE_USB_IRQ_BADGE = 1u << 24,
-  WAFFLE_DIAG_VA = 0x0c0f0000u,
+  WAFFLE_DIAG_VA = 0x0c0d0000u,
   WAFFLE_DIAG_USB_VA = 0x4912d000u,
   WAFFLE_DIAG_MAGIC = 0x57414644u, /* "WAFD" */
+  WAFFLE_POWER_DIAG_VA = 0x09050000u,
+  WAFFLE_POWER_DIAG_USB_VA = 0x4912e000u,
 };
 
 #ifdef WAFFLE_USB
@@ -78,7 +80,24 @@ static inline void waffle_usb_irq(void) {
   }
 }
 
-/* Read-only supervisor/fault telemetry page exposed to USB_DIAG at 0x4912d000. */
+#ifdef WAFFLE_POWER
+static inline void waffle_power_diag_init(void) {
+  if (!procs[POWER].task.pd) return;
+  seL4_CPtr pframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(pframe, &procs[POWER].task, WAFFLE_POWER_DIAG_VA, seL4_AllRights);
+  /* Mint badged seL4_CapSMC caps for PSCI SYSTEM_OFF (slot 14) and SYSTEM_RESET (slot 16). */
+  check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x84000008ul));
+  check(seL4_CNode_Mint(procs[POWER].task.caps, 16, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x84000009ul));
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(pframe, &procs[USB_DIAG].task, WAFFLE_POWER_DIAG_USB_VA, seL4_CanRead);
+#endif
+}
+#endif
 static inline void waffle_diag_init(void) {
   if (!procs[USB_DIAG].task.pd) return;
   seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);

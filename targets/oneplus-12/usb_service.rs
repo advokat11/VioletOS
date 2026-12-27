@@ -9,13 +9,14 @@ mod usb;
 use usb::PAGE;
 
 /// Address, length, whether the computer may write (system/supervisor/supervisor.c maps them).
-pub const WINDOWS: [(u32, u32, bool); 9] = [
+pub const WINDOWS: [(u32, u32, bool); 10] = [
     (0x4910_0000, 0x1_1000, true),   // installs (tools/emulator_push.py)
     (0x4912_0000, 0x2000, true),     // touches for Display
     (0x4912_2000, 0x1000, false),    // what Display took
     (0x4912_4000, 0x1000, true),     // commands for the Open Runtime: the header
     (0x4912_8000, 0x5000, false),    // its state and answers
     (0x4912_d000, 0x1000, false),    // supervisor/fault diagnostics (WAFFLE_DIAG)
+    (0x4912_e000, 0x1000, false),    // power/SPMI/TSENS/EPSS diagnostics
     (0x4913_0000, 0x1_0000, false),  // its log and long answers
     (0x4914_0000, 0x1_0000, true),   // the commands
     (0x7945_0000, 720 * 1600 * 4, false), // the screen
