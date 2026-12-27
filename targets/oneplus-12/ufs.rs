@@ -28,6 +28,9 @@ const SMMU_CB0_VA: usize = 0x0c10_3000; // PA 0x1508_0000 (4 KiB RW: CB=0)
 const DIAG_VA: usize = 0x0c10_4000; // shared RW to STORAGE, RO to USB_DIAG @ 0x4912_6000
 const DMA_VA: usize = 0x0c20_0000; // PA 0xb200_0000 (2 MiB RW, cacheable + dc civac)
 const DMA_PA: u32 = 0xb200_0000;
+const FW_STAGE_VA: usize = 0x0c40_0000; // PA 0xb220_0000..0xb2a0_0000 (8 MiB RW, shared RO to RADIO)
+const FW_STAGE_BYTES: usize = 0x0080_0000;
+const FW_STAGE_MAGIC: u32 = 0x3157_4657; // "WFW1"
 
 // Layout inside DMA_VA / DMA_PA (2 MiB = 0x20_0000 bytes).
 const UTRL_OFF: usize = 0x0000;
@@ -437,11 +440,12 @@ pub fn fat_lookup_path<R: PartReader>(
     Ok(last)
 }
 
-pub fn fat_hash_file<R: PartReader>(
+pub fn fat_hash_file_into<R: PartReader>(
     r: &mut R,
     bpb: &FatBpb,
     entry: &FatEntry,
     scratch: &mut [u8],
+    mut on_chunk: impl FnMut(&[u8]),
 ) -> Result<([u8; 32], u32), ()> {
     let mut hasher = sha256::Sha256::new();
     let clus_bytes = u64::from(bpb.sec_per_clus) * u64::from(bpb.bytes_per_sector);
@@ -459,6 +463,7 @@ pub fn fat_hash_file<R: PartReader>(
             let want = (clus_bytes - pos).min(rem).min(scratch.len() as u64) as usize;
             r.read_bytes(base + pos, &mut scratch[..want])?;
             hasher.update(&scratch[..want]);
+            on_chunk(&scratch[..want]);
             pos += want as u64;
             rem -= want as u64;
         }
@@ -468,6 +473,15 @@ pub fn fat_hash_file<R: PartReader>(
         }
     }
     Ok((hasher.finish(), clusters_read))
+}
+
+pub fn fat_hash_file<R: PartReader>(
+    r: &mut R,
+    bpb: &FatBpb,
+    entry: &FatEntry,
+    scratch: &mut [u8],
+) -> Result<([u8; 32], u32), ()> {
+    fat_hash_file_into(r, bpb, entry, scratch, |_| {})
 }
 
 #[cfg(target_os = "none")]
@@ -1090,14 +1104,80 @@ mod hw {
                     if let Ok(ent) = fat_lookup_path(&mut reader, &bpb, &[b"image", b"kiwi", b"amss20.bin"]) {
                         diag(69, ent.size);
                         let mut scratch = [0u8; 16384];
-                        if let Ok((digest, clusters)) = fat_hash_file(&mut reader, &bpb, &ent, &mut scratch) {
+                        let amss_off = 0x1000usize;
+                        let mut staged_amss = 0usize;
+                        let amss_fits = amss_off + (ent.size as usize) <= FW_STAGE_BYTES;
+                        let res = fat_hash_file_into(&mut reader, &bpb, &ent, &mut scratch, |chunk| {
+                            if amss_fits && staged_amss + chunk.len() <= ent.size as usize {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        chunk.as_ptr(),
+                                        (FW_STAGE_VA + amss_off + staged_amss) as *mut u8,
+                                        chunk.len(),
+                                    );
+                                }
+                                staged_amss += chunk.len();
+                            }
+                        });
+                        if let Ok((digest, clusters)) = res {
                             diag(70, clusters);
                             for w in 0..8 {
                                 diag(72 + w, u32::from_be_bytes([
                                     digest[4 * w], digest[4 * w + 1], digest[4 * w + 2], digest[4 * w + 3],
                                 ]));
                             }
-                            diag(71, u32::from(digest == EXPECTED_AMSS20_SHA256));
+                            let sha_ok = digest == EXPECTED_AMSS20_SHA256;
+                            diag(71, u32::from(sha_ok));
+                            // Also stage phy_ucode20.elf right after amss20.bin in WAFFLE_FW_STAGE.
+                            let phy_off = (amss_off + staged_amss + 0xfff) & !0xfff;
+                            let mut phy_len = 0usize;
+                            if amss_fits && staged_amss == ent.size as usize {
+                                if let Ok(pent) = fat_lookup_path(&mut reader, &bpb, &[b"image", b"kiwi", b"phy_ucode20.elf"]) {
+                                    if phy_off + (pent.size as usize) <= FW_STAGE_BYTES {
+                                        let pres = fat_hash_file_into(&mut reader, &bpb, &pent, &mut scratch, |chunk| {
+                                            if phy_len + chunk.len() <= pent.size as usize {
+                                                unsafe {
+                                                    core::ptr::copy_nonoverlapping(
+                                                        chunk.as_ptr(),
+                                                        (FW_STAGE_VA + phy_off + phy_len) as *mut u8,
+                                                        chunk.len(),
+                                                    );
+                                                }
+                                                phy_len += chunk.len();
+                                            }
+                                        });
+                                        if pres.is_err() || phy_len != pent.size as usize {
+                                            phy_len = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            if sha_ok && phy_len > 0 {
+                                civac(FW_STAGE_VA + amss_off, staged_amss);
+                                civac(FW_STAGE_VA + phy_off, phy_len);
+                                unsafe {
+                                    let hdr = FW_STAGE_VA as *mut u32;
+                                    hdr.add(0).write_volatile(FW_STAGE_MAGIC);
+                                    hdr.add(2).write_volatile(amss_off as u32);
+                                    hdr.add(3).write_volatile(staged_amss as u32);
+                                    hdr.add(4).write_volatile(phy_off as u32);
+                                    hdr.add(5).write_volatile(phy_len as u32);
+                                    hdr.add(6).write_volatile(1);
+                                    hdr.add(7).write_volatile((phy_off + phy_len) as u32);
+                                    for w in 0..8 {
+                                        hdr.add(8 + w).write_volatile(u32::from_be_bytes([
+                                            digest[4 * w], digest[4 * w + 1], digest[4 * w + 2], digest[4 * w + 3],
+                                        ]));
+                                    }
+                                    dsb();
+                                    hdr.add(1).write_volatile(1); // ready = 1 LAST
+                                }
+                                civac(FW_STAGE_VA, 64);
+                                diag(120, FW_STAGE_MAGIC);
+                                diag(121, 1);
+                                diag(122, staged_amss as u32);
+                                diag(123, phy_len as u32);
+                            }
                             diag(1, 8); // DONE!
                         } else {
                             diag(2, 0x303);

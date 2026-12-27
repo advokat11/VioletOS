@@ -17,6 +17,8 @@ enum {
   WAFFLE_POWER_DIAG_USB_VA = 0x4912e000u,
   WAFFLE_UFS_DIAG_VA = 0x0c104000u,
   WAFFLE_UFS_DIAG_USB_VA = 0x49126000u,
+  WAFFLE_WLAN_DIAG_VA = 0x0c028000u,
+  WAFFLE_WLAN_DIAG_USB_VA = 0x49127000u,
 };
 
 #ifdef WAFFLE_USB
@@ -109,6 +111,36 @@ static inline void waffle_ufs_diag_init(void) {
   if (procs[USB_DIAG].task.pd)
     map_shared(uframe, &procs[USB_DIAG].task, WAFFLE_UFS_DIAG_USB_VA, seL4_CanRead);
 #endif
+}
+#endif
+#ifdef WAFFLE_WLAN
+static inline void waffle_wlan_init(void) {
+  if (!procs[RADIO].task.pd) return;
+  seL4_CPtr wframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(wframe, &procs[RADIO].task, WAFFLE_WLAN_DIAG_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(wframe, &procs[USB_DIAG].task, WAFFLE_WLAN_DIAG_USB_VA, seL4_CanRead);
+#endif
+  /* Share apps-smmu GR0/GR1 (4 KiB uncached RW) and FW_STAGE (4x2 MiB cacheable RO)
+   * already allocated for STORAGE in devices[] so seL4 never double-retypes them. */
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.pa == 0x15000000 || d.pa == 0x15001000) {
+      seL4_Word va = d.pa == 0x15000000 ? 0x0c010000u : 0x0c011000u;
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, va, seL4_AllRights, seL4_ARM_ExecuteNever));
+    } else if (d.pa >= 0xb2200000 && d.pa < 0xb2a00000) {
+      seL4_Word va = 0x0c400000u + (d.pa - 0xb2200000u);
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, va, seL4_CanRead,
+                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+    }
+  }
 }
 #endif
 static inline void waffle_diag_init(void) {

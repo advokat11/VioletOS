@@ -60,6 +60,7 @@ def main():
     ap.add_argument("--usb-try", action="store_true", help="только проверить USB из загрузчика")
     ap.add_argument("--skip-apps", action="store_true", help="взять готовый initfs.cpio")
     ap.add_argument("--cores", type=int, default=8, help="число ядер seL4 SMP (1..8)")
+    ap.add_argument("--wlan-fw", type=Path, default=None, help="каталог с bdwlan.b0c и regdb.bin")
     a = ap.parse_args()
     if not 1 <= a.cores <= 8: sys.exit("--cores must be 1..8")
     os.environ["VIOLET_CORES"] = str(a.cores)
@@ -100,10 +101,25 @@ def main():
               "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic", "-ffunction-sections", "-fdata-sections",
               *cas.c_remap_flags(REPO, out)]
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
+    run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
+    wlan_dir = a.wlan_fw or (REPO / "build/oneplus-12/wlan")
+    wlan_ok = (not a.qemu) and (wlan_dir / "bdwlan.b0c").is_file() and (wlan_dir / "regdb.bin").is_file()
+    radio_objs = []
+    if wlan_ok:
+        (out / "waffle_wlan_fw.S").write_text(
+            '.section .rodata.waffle_wlan_fw,"a"\n.balign 16\n'
+            '.globl waffle_bdwlan_start, waffle_bdwlan_end, waffle_regdb_start, waffle_regdb_end\n'
+            f'waffle_bdwlan_start: .incbin "{(wlan_dir / "bdwlan.b0c").resolve()}"\nwaffle_bdwlan_end:\n'
+            '.balign 16\n'
+            f'waffle_regdb_start: .incbin "{(wlan_dir / "regdb.bin").resolve()}"\nwaffle_regdb_end:\n'
+        )
+        run([*common, "-c", out / "waffle_wlan_fw.S", "-o", out / "waffle_wlan_fw.o"])
+        radio_objs.append(out / "waffle_wlan_fw.o")
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
-               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS"]), *(["-DWAFFLE_USB"] if a.usb else [])]
-    run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
+               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS"]),
+               *(["-DWAFFLE_WLAN"] if wlan_ok else []),
+               *(["-DWAFFLE_USB"] if a.usb else [])]
 
     from firmware import prepare
     prepare(out, "qemu", None)
@@ -118,6 +134,8 @@ def main():
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",
                         touch_backend=None if a.qemu else HERE / "touch.rs",
                         power_backend=None if a.qemu else HERE / "power.rs",
+                        radio_backend=HERE / "radio.rs" if wlan_ok else None,
+                        radio_objects=radio_objs,
                         ufs_probe=None if a.qemu else HERE / "ufs.rs")
     (out / "catalog.S").write_text(
         '.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\n'

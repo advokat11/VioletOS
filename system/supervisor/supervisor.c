@@ -474,7 +474,7 @@ static bool valid_package(const struct package *p, unsigned limit) {
   // The handset's Radio: ABI 3 has 128 KiB of private RAM, ABI 4 has 192 KiB.
   if (p->id==RADIO && (p->abi==(3|ABI_ARCH) || p->abi==(4|ABI_ARCH))) abi_ok=true;
 #endif
-#ifdef FOGONA_WLAN_LOADER
+#if defined(FOGONA_WLAN_LOADER) || defined(WAFFLE_WLAN)
   if (p->id == RADIO && p->abi == (5 | ABI_ARCH)) abi_ok = true;
 #endif
   bool allowed_id = p->id < COUNT || p->id == AUDIO || p->id == OPEN_RT || p->id == CAMERA;
@@ -745,7 +745,7 @@ static void prepare_process(unsigned id) {
   if (pkg->id==RADIO && (pkg->abi==(3|ABI_ARCH) || pkg->abi==(4|ABI_ARCH)))
     for (unsigned off=0;off<(pkg->abi==(4|ABI_ARCH) ? 0x30000u : 0x20000u);off+=PAGE) private_page(p,0x02800000+off,0,0,false);
 #endif
-#ifdef FOGONA_WLAN_LOADER
+#if defined(FOGONA_WLAN_LOADER) || defined(WAFFLE_WLAN)
   if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
     for (unsigned off = 0; off < 0x100000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
@@ -1118,12 +1118,27 @@ static struct device_page devices[] = {
 #endif
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
     {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: GCC PCIe0/aggre page (strictly below USB 0x00139000).
+    {RADIO, 0x00110000, 0x0c000000, 0},
+#endif
 #if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
     // OnePlus 12, developer builds: USB's clocks and controller (targets/oneplus-12/usb.rs).
     {USB_DIAG, 0x00139000, 0x0a639000, 0},
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: GCC, PARF, PHY (strictly between USB 0x00139000 and UFSHC 0x01d84000).
+    {RADIO, 0x00152000, 0x0c001000, 0}, {RADIO, 0x0016b000, 0x0c002000, 0},
+    {RADIO, 0x0016c000, 0x0c003000, 0},
+    {RADIO, 0x01c00000, 0x0c004000, 0}, {RADIO, 0x01c01000, 0x0c005000, 0},
+    {RADIO, 0x01c06000, 0x0c006000, 0}, {RADIO, 0x01c07000, 0x0c007000, 0},
+#endif
 #ifdef WAFFLE_UFS
-    // OnePlus 12: UFSHC core regs (strictly between GCC 0x00139000 and USB 0x0a60c000).
+    // OnePlus 12: UFSHC core regs (strictly between GCC 0x00139000/PHY and USB 0x0a60c000).
     {STORAGE, 0x01d84000, 0x0c100000, 0},
+#endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: TCSR PCIe0 refclk page (between UFSHC and USB 0x0a60c000).
+    {RADIO, 0x01ff1000, 0x0c008000, 0},
 #endif
     {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
 #elif defined(WAFFLE_UFS)
@@ -1142,11 +1157,21 @@ static struct device_page devices[] = {
     {POWER, 0x0c500000, 0x09400000, 0, 20}, {POWER, 0x0c600000, 0x09500000, 0, 20},
     {POWER, 0x0c700000, 0x09600000, 0, 20}, {POWER, 0x0c800000, 0x09700000, 0, 20},
 #endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: WCN7850 TLMM pins 16..19 (strictly below TOUCH 0x0f130000).
+    {RADIO, 0x0f110000, 0x0c009000, 0}, {RADIO, 0x0f111000, 0x0c00a000, 0},
+    {RADIO, 0x0f112000, 0x0c00b000, 0}, {RADIO, 0x0f113000, 0x0c00c000, 0},
+#endif
 #ifdef WAFFLE_TOUCH
     // OnePlus 12: the touch controller's pins, a TLMM page each: MISO, MOSI,
     // clock, chip select, interrupt (targets/oneplus-12/touch.rs).
     {TOUCH, 0x0f130000, 0x09010000, 0},   {TOUCH, 0x0f131000, 0x09011000, 0},
     {TOUCH, 0x0f132000, 0x09012000, 0},   {TOUCH, 0x0f133000, 0x09013000, 0},
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: WCN7850 TLMM pins 94..96 (PERST, CLKREQ, WAKE).
+    {RADIO, 0x0f15e000, 0x0c00d000, 0}, {RADIO, 0x0f15f000, 0x0c00e000, 0},
+    {RADIO, 0x0f160000, 0x0c00f000, 0},
+#endif
     {TOUCH, 0x0f1a2000, 0x09014000, 0},
 #endif
 #ifdef WAFFLE_UFS
@@ -1154,14 +1179,40 @@ static struct device_page devices[] = {
     {STORAGE, 0x15000000, 0x0c101000, 0}, {STORAGE, 0x15001000, 0x0c102000, 0},
     {STORAGE, 0x15080000, 0x0c103000, 0},
 #endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: apps-smmu CB=40 (PCIe0) and RPMh RSC.
+    {RADIO, 0x150a8000, 0x0c012000, 0}, {RADIO, 0x17a20000, 0x0c013000, 0},
+#endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: EPSS CPUfreq domains 0..3 (strictly above TLMM 0x0f1a2000).
     {POWER, 0x17d91000, 0x09040000, 0}, {POWER, 0x17d92000, 0x09041000, 0},
     {POWER, 0x17d93000, 0x09042000, 0}, {POWER, 0x17d94000, 0x09043000, 0},
 #endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: PCIe0 DBI/ATU/CONF/BAR0 (uncached MMIO), Command DB (RO), and 32 MiB WLAN DMA.
+    {RADIO, 0x60000000, 0x0c014000, 0}, {RADIO, 0x60001000, 0x0c015000, 0},
+    {RADIO, 0x60100000, 0x0c016000, 0}, {RADIO, 0x60400000, 0x0c200000, 0, 21},
+    {RADIO, 0x81c60000, 0x0c020000, 0}, {RADIO, 0x81c61000, 0x0c021000, 0},
+    {RADIO, 0x81c62000, 0x0c022000, 0}, {RADIO, 0x81c63000, 0x0c023000, 0},
+    {RADIO, 0x81c64000, 0x0c024000, 0}, {RADIO, 0x81c65000, 0x0c025000, 0},
+    {RADIO, 0x81c66000, 0x0c026000, 0}, {RADIO, 0x81c67000, 0x0c027000, 0},
+    {RADIO, 0xb0000000, 0x0d400000, 0, 21}, {RADIO, 0xb0200000, 0x0d600000, 0, 21},
+    {RADIO, 0xb0400000, 0x0d800000, 0, 21}, {RADIO, 0xb0600000, 0x0da00000, 0, 21},
+    {RADIO, 0xb0800000, 0x0dc00000, 0, 21}, {RADIO, 0xb0a00000, 0x0de00000, 0, 21},
+    {RADIO, 0xb0c00000, 0x0e000000, 0, 21}, {RADIO, 0xb0e00000, 0x0e200000, 0, 21},
+    {RADIO, 0xb1000000, 0x0e400000, 0, 21}, {RADIO, 0xb1200000, 0x0e600000, 0, 21},
+    {RADIO, 0xb1400000, 0x0e800000, 0, 21}, {RADIO, 0xb1600000, 0x0ea00000, 0, 21},
+    {RADIO, 0xb1800000, 0x0ec00000, 0, 21}, {RADIO, 0xb1a00000, 0x0ee00000, 0, 21},
+    {RADIO, 0xb1c00000, 0x0f000000, 0, 21}, {RADIO, 0xb1e00000, 0x0f200000, 0, 21},
+#endif
 #ifdef WAFFLE_UFS
-    // OnePlus 12: 2 MiB DMA block at 0xb2000000 for UFS CB=0 (between EPSS and 0x8c9000000).
+    // OnePlus 12: 2 MiB DMA block at 0xb2000000 for UFS CB=0 (between EPSS/WLAN and 0x8c9000000).
     {STORAGE, 0xb2000000, 0x0c200000, 0, 21},
+#endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: 8 MiB FW staging window (STORAGE RW, shared RO to RADIO in waffle_wlan_init).
+    {STORAGE, 0xb2200000, 0x0c400000, 0, 21}, {STORAGE, 0xb2400000, 0x0c600000, 0, 21},
+    {STORAGE, 0xb2600000, 0x0c800000, 0, 21}, {STORAGE, 0xb2800000, 0x0ca00000, 0, 21},
 #endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
@@ -2311,7 +2362,11 @@ static void wire(void) {
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     unsigned bits = devices[i].bits ? devices[i].bits : 12;
 #if VM_AARCH64
-    device_attrs = devices[i].pa >= 0x40000000 ? seL4_ARM_PageCacheable : 0;
+    device_attrs = (devices[i].pa >= 0x40000000
+#ifdef WAFFLE_WLAN
+                    && !(devices[i].pa >= 0x60000000 && devices[i].pa < 0x60600000)
+#endif
+                   ) ? seL4_ARM_PageCacheable : 0;
 #endif
     // A 64 KiB / 1 MiB frame waits unmapped (made at an aligned spare address here) for its process.
     device(0, devices[i].pa,
@@ -2619,6 +2674,9 @@ static void wire(void) {
 #ifdef WAFFLE_UFS
   waffle_ufs_diag_init();
 #endif
+#ifdef WAFFLE_WLAN
+  waffle_wlan_init();
+#endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page
     // (services/camera/process.rs): its requests and Camera's state. The
@@ -2716,10 +2774,18 @@ static void wire(void) {
         d.pa == 0x0c400000 || d.pa == 0x0c402000 || d.pa == 0x0c42d000)
       ro = true;
 #endif
+#ifdef WAFFLE_WLAN
+    if (d.pa >= 0x81c60000 && d.pa < 0x81c68000)
+      ro = true;
+#endif
     seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;
-    if (d.pa >= 0x40000000) attrs |= seL4_ARM_PageCacheable;
+    if (d.pa >= 0x40000000
+#ifdef WAFFLE_WLAN
+        && !(d.pa >= 0x60000000 && d.pa < 0x60600000)
+#endif
+       ) attrs |= seL4_ARM_PageCacheable;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits), rights, attrs));

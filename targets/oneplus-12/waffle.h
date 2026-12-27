@@ -13,6 +13,13 @@
 #define WAFFLE_POOL_BASE 0x900000000ull
 static inline seL4_Word board_pa(seL4_Word pa) {
     if(pa>=WAFFLE_POOL_BASE) return pa;
+#ifdef WAFFLE_WLAN
+    if(pa==0x00110000 || pa==0x00152000 || pa==0x0016b000 || pa==0x0016c000 ||
+       (pa>=0x01c00000 && pa<0x01c08000) || pa==0x01ff1000 ||
+       pa==0x150a8000 || pa==0x17a20000 ||
+       (pa>=0x60000000 && pa<0x60600000) ||
+       (pa>=0x81c60000 && pa<0x81c68000)) return pa; // GCC, PARF/PHY, TCSR, CB40, RSC, PCIe0, CMDDB
+#endif
 #ifdef WAFFLE_UFS
     if(pa==0x01d84000 || pa==0x15000000 || pa==0x15001000 || pa==0x15080000) return pa; // UFSHC, apps-smmu GR0/GR1/CB0
 #endif
