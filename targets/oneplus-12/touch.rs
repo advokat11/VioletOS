@@ -391,6 +391,55 @@ pub extern "C" fn touch_sample(x: &mut u32, y: &mut u32, down: &mut bool) -> boo
     true
 }
 
+/// TLMM GPIO 162 interrupt configuration (pinctrl-pineapple.c / pinctrl-msm.c):
+///   +0x08 INTR_CFG: TARGET_PROC(7:5)=3 APSS (7 NONE), RAW_STATUS_EN(4)=1,
+///                   INTR_DECT_CTL(3:2)=2 falling-edge, POL_CTL(1)=1, INTR_ENABLE(0)=1.
+///   +0x0c INTR_STATUS: bit 0 latched interrupt (write 0 to clear).
+#[cfg(all(not(test), not(touch_loader)))]
+mod irq {
+    const IRQ_PIN: usize = 0x0901_4000;
+    const INTR_CFG: usize = IRQ_PIN + 0x08;
+    const INTR_STATUS: usize = IRQ_PIN + 0x0c;
+    const CFG_MASKED: u32 = (3 << 5) | (1 << 4) | (2 << 2) | (1 << 1); // 0x7a
+    const CFG_ARMED: u32 = CFG_MASKED | 1;                             // 0x7b
+    const CFG_OFF: u32 = 7 << 5;                                       // 0xe0
+
+    #[inline(always)]
+    fn rd(a: usize) -> u32 {
+        unsafe { (a as *const u32).read_volatile() }
+    }
+    #[inline(always)]
+    fn wr(a: usize, v: u32) {
+        unsafe {
+            (a as *mut u32).write_volatile(v);
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn touch_irq_start() -> bool {
+        wr(INTR_CFG, CFG_MASKED);
+        wr(INTR_STATUS, 0);
+        wr(INTR_CFG, CFG_ARMED);
+        (rd(INTR_CFG) & CFG_ARMED) == CFG_ARMED
+    }
+
+    #[no_mangle]
+    pub extern "C" fn touch_irq_take() -> bool {
+        let latched = (rd(INTR_STATUS) & 1) != 0;
+        if latched {
+            wr(INTR_STATUS, 0);
+        }
+        latched
+    }
+
+    #[no_mangle]
+    pub extern "C" fn touch_irq_stop() {
+        wr(INTR_CFG, CFG_OFF);
+        wr(INTR_STATUS, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

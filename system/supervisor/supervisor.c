@@ -229,7 +229,7 @@ static seL4_CPtr display_note;
 // platform/sel4/board/moto_pool.h), and 2^20 for Fogona's 2 GiB (32 MiB, from
 // 0xc2000000, targets/moto-g-play-2024/board.dts). OPEN_BITS, the Open
 // Runtime's own: 2^14 (pages.rs RUNTIME_CNODE_BITS), no pool page in it.
-#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA)
+#if defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && !defined(VIOLET_WAFFLE)
 enum { PROCMGR_BITS = 18 };
 #elif !VM_AARCH64
 enum { PROCMGR_BITS = 17 };
@@ -308,6 +308,8 @@ static unsigned heartbeat;
 #endif
 #ifdef VIOLET_FOGONA
 enum { TOUCH_GIC_IRQ = 259, TOUCH_INJECT_BADGE = 1u << 21, TOUCH_EVENT_PRIORITY = 151 };
+#elif defined(VIOLET_WAFFLE)
+enum { TOUCH_GIC_IRQ = 240, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e0000 };
 #elif defined(VIOLET_QEMU) && !defined(VIOLET_FOGONA) && VM_AARCH64 && !defined(VIOLET_TEST_ISOLATION)
 enum { TOUCH_GIC_IRQ = 33, TOUCH_EVENT_PRIORITY = 151, TOUCH_RING_VA = 0x0c0e0000 };
 #else
@@ -1652,6 +1654,9 @@ static void give_pm(unsigned slot, seL4_CPtr cap) {
   check(seL4_CNode_Copy(procs[PROCMGR].task.caps, slot, PROCMGR_BITS, seL4_CapInitThreadCNode, cap, SEL4_DEPTH,
                         seL4_AllRights));
 }
+#ifdef VIOLET_WAFFLE
+#include "waffle_supervisor.h"
+#endif
 // The process manager's capabilities and the pages it shares with the Open
 // Runtime (the pool and the apps' kernel memory follow in open_runtime).
 static void procmgr_setup(struct task *t, struct task *pm) {
@@ -1939,7 +1944,7 @@ static void open_runtime(void) {
   // MiB of spare untypeds (strictly never from shared `ram`) for 32 x 4 MiB
   // total app kernel slices.
   if (kernel_memory) give_pm(PM_SLOT_KERNEL, kernel_memory);
-#ifdef VIOLET_FOGONA
+#if defined(VIOLET_FOGONA) || defined(VIOLET_WAFFLE)
   seL4_CPtr table_memory = spare_ram_in(seL4_UntypedObject, 23, false);
   if (!table_memory) table_memory = spare_ram(seL4_UntypedObject, 23);
   if (table_memory) give_pm(PM_SLOT_TABLES, table_memory);
@@ -1968,7 +1973,9 @@ static void open_runtime(void) {
 #endif
   // 128 MiB at 0x50000000 (the block ends at a hole at 0x5f000000) and 256 MiB
   // at 0x60000000, below the framebuffer. The Open Runtime cuts them into pages.
+#ifndef VIOLET_WAFFLE
   give_pm(PM_SLOT_POOL, device_untyped(0x50000000, 27));
+#endif
   open_surface(0x58000000, 0);
   open_surface(0x58800000, 1);
 #if VM_AARCH64
@@ -1988,7 +1995,11 @@ static void open_runtime(void) {
   check(seL4_CNode_Copy(t->caps, OPEN_SLOT_HOTSWAP, OPEN_BITS, seL4_CapInitThreadCNode, WINDOW_FIRST, SEL4_DEPTH,
                         seL4_CanRead));
 #endif
+#ifdef VIOLET_WAFFLE
+  waffle_give_pool();
+#else
   give_pm(PM_SLOT_POOL + 1, device_untyped(0x60000000, 28));
+#endif
 #endif
 #else
   // The loader leaves "OPEN" at 0x43ffffec after staging the image at
@@ -2565,6 +2576,8 @@ static void wire(void) {
   }
 #ifdef WAFFLE_USB
   prepare_process(USB_DIAG);
+  waffle_usb_irq();
+  waffle_diag_init();
 #endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page
@@ -3120,6 +3133,13 @@ static void dismantle(void) {
     seL4_CNode_Delete(seL4_CapInitThreadCNode, touch_irq_handler, SEL4_DEPTH);
     touch_irq_handler = 0;
   }
+#ifdef WAFFLE_USB
+  if (waffle_usb_irq_handler) {
+    seL4_CNode_Delete(seL4_CapInitThreadCNode, waffle_usb_irq_handler, SEL4_DEPTH);
+    waffle_usb_irq_handler = 0;
+  }
+  waffle_diag = 0;
+#endif
   if (gpu_irq_handler) {
     seL4_CNode_Delete(seL4_CapInitThreadCNode, gpu_irq_handler, SEL4_DEPTH);
     gpu_irq_handler = 0;
@@ -3851,6 +3871,9 @@ void root_main(seL4_BootInfo *bi) {
     unsigned limit = freq * (report[5] == 1 ? 2 : 20);
     check(seL4_TCB_SetPriority(seL4_CapInitThreadTCB, seL4_CapInitThreadTCB,
                                100));
+#ifdef WAFFLE_USB
+    waffle_diag_update(generation, faults, report[4], tk_ready, ticks());
+#endif
 #endif
     for (;;) {
       // A whole word: the kernel stores one there (64 bits on AArch64).
@@ -3903,6 +3926,9 @@ void root_main(seL4_BootInfo *bi) {
         }
 #endif
         unsigned id = stalled(limit);
+#ifdef WAFFLE_USB
+        waffle_diag_update(generation, faults, report[4], tk_ready, ticks());
+#endif
         if (id)
           badge = 16 + id;
         else {
@@ -3973,6 +3999,11 @@ void root_main(seL4_BootInfo *bi) {
         last_fault[0] = (unsigned)badge - 16;
         last_fault[1] = seL4_MessageInfo_get_label(msg);
         for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+#ifdef WAFFLE_USB
+        waffle_diag_save_fault(last_fault[0], last_fault[1], last_fault[2], last_fault[3],
+                               last_fault[4], last_fault[5], generation, ticks());
+        waffle_diag_update(generation, faults, report[4], tk_ready, ticks());
+#endif
         // A process manager panic: in place of the handler's pc and stack,
         // the return addresses it found on its stack, two to a word
         // ((address - 0x100000) / 4, low half first; README "Faults").

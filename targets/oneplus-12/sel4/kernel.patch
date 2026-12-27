@@ -1,6 +1,6 @@
 diff -ruN a/include/drivers/timer/arm_generic.h b/include/drivers/timer/arm_generic.h
---- a/include/drivers/timer/arm_generic.h	2026-12-24 12:12:38.195567433 +0300
-+++ b/include/drivers/timer/arm_generic.h	2026-12-24 12:46:46.733471539 +0300
+--- a/include/drivers/timer/arm_generic.h	2026-12-27 19:50:49.463870010 +0300
++++ b/include/drivers/timer/arm_generic.h	2026-12-27 19:50:49.479870390 +0300
 @@ -39,8 +39,34 @@
  }
  #else /* CONFIG_KERNEL_MCS */
@@ -37,8 +37,8 @@ diff -ruN a/include/drivers/timer/arm_generic.h b/include/drivers/timer/arm_gene
      /* Ensure that the timer deasserts the IRQ before GIC EOIR/DIR.
       * This is sufficient to remove the pending state from the GICR
 diff -ruN a/src/arch/arm/64/c_traps.c b/src/arch/arm/64/c_traps.c
---- a/src/arch/arm/64/c_traps.c	2026-12-24 12:12:38.198158135 +0300
-+++ b/src/arch/arm/64/c_traps.c	2026-12-24 12:35:11.202953624 +0300
+--- a/src/arch/arm/64/c_traps.c	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/64/c_traps.c	2026-12-27 19:50:49.479870390 +0300
 @@ -111,6 +111,10 @@
  
  void VISIBLE c_handle_invalid_vector_entry(word_t vect_offset, word_t pc)
@@ -51,8 +51,8 @@ diff -ruN a/src/arch/arm/64/c_traps.c b/src/arch/arm/64/c_traps.c
      printf("Vector: 0x%"SEL4_PRIx_word" (%s)\n", vect_offset, vect_offset_to_name(vect_offset));
      printf("Fault attributed to program counter: 0x%"SEL4_PRIx_word"\n", pc);
 diff -ruN a/src/arch/arm/64/idle.c b/src/arch/arm/64/idle.c
---- a/src/arch/arm/64/idle.c	2026-12-24 12:12:38.198175084 +0300
-+++ b/src/arch/arm/64/idle.c	2026-12-24 13:01:11.589225070 +0300
+--- a/src/arch/arm/64/idle.c	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/64/idle.c	2026-12-27 19:50:49.479870390 +0300
 @@ -7,19 +7,70 @@
  #include <config.h>
  #include <mode/machine.h>
@@ -130,8 +130,8 @@ diff -ruN a/src/arch/arm/64/idle.c b/src/arch/arm/64/idle.c
      UNREACHABLE();
  }
 diff -ruN a/src/arch/arm/64/kernel/vspace.c b/src/arch/arm/64/kernel/vspace.c
---- a/src/arch/arm/64/kernel/vspace.c	2026-12-24 12:12:38.198181391 +0300
-+++ b/src/arch/arm/64/kernel/vspace.c	2026-12-24 13:01:52.626303414 +0300
+--- a/src/arch/arm/64/kernel/vspace.c	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/64/kernel/vspace.c	2026-12-27 19:50:49.479870390 +0300
 @@ -22,6 +22,7 @@
  #include <arch/kernel/vspace.h>
  #include <linker.h>
@@ -237,8 +237,8 @@ diff -ruN a/src/arch/arm/64/kernel/vspace.c b/src/arch/arm/64/kernel/vspace.c
                               NORMAL_WT);
  
 diff -ruN a/src/arch/arm/64/traps.S b/src/arch/arm/64/traps.S
---- a/src/arch/arm/64/traps.S	2026-12-24 12:12:38.198246944 +0300
-+++ b/src/arch/arm/64/traps.S	2026-12-24 12:56:55.422184965 +0300
+--- a/src/arch/arm/64/traps.S	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/64/traps.S	2026-12-27 19:50:49.479870390 +0300
 @@ -140,6 +140,21 @@
  END_FUNC(invalid_vector_entry)
  
@@ -262,8 +262,8 @@ diff -ruN a/src/arch/arm/64/traps.S b/src/arch/arm/64/traps.S
      /* Read esr and branch to respective labels */
      mrs     x25, ESR
 diff -ruN a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
---- a/src/arch/arm/machine/gic_v3.c	2026-12-24 12:12:38.198387556 +0300
-+++ b/src/arch/arm/machine/gic_v3.c	2026-12-24 12:38:58.065197278 +0300
+--- a/src/arch/arm/machine/gic_v3.c	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/machine/gic_v3.c	2026-12-27 19:50:49.479870390 +0300
 @@ -157,6 +157,16 @@
  }
  
@@ -334,17 +334,88 @@ diff -ruN a/src/arch/arm/machine/gic_v3.c b/src/arch/arm/machine/gic_v3.c
          gic_rdist_sgi_ppi_map[CURRENT_CPU_INDEX()]->igroupr0 = IRQ_SET_ALL;
      }
  
+@@ -432,17 +442,19 @@
+ void ipi_send_target(irq_t irq, word_t cpuTargetList)
+ {
+     uint64_t sgi1r_base = ((word_t) IRQT_TO_IRQ(irq)) << ICC_SGI1R_INTID_SHIFT;
+-    word_t sgi1r[CONFIG_MAX_NUM_NODES];
++    word_t sgi1r[CONFIG_MAX_NUM_NODES < 8 ? 8 : CONFIG_MAX_NUM_NODES];
+     word_t last_aff1 = 0;
+ 
++    for (word_t i = 0; i < ARRAY_SIZE(sgi1r); i++) {
++        sgi1r[i] = 0;
++    }
+     for (word_t i = 0; i < CONFIG_MAX_NUM_NODES; i++) {
+-        sgi1r[i] = 0;
+         if (cpuTargetList & BIT(i)) {
+             word_t mpidr = mpidr_map[i];
+             word_t aff1 = MPIDR_AFF1(mpidr);
+             word_t aff0 = MPIDR_AFF0(mpidr);
+             // AFF1 is assumed to be contiguous and less than CONFIG_MAX_NUM_NODES.
+             // The targets are grouped by AFF1.
+-            assert(aff1 >= 0 && aff1 < CONFIG_MAX_NUM_NODES);
++            assert(aff1 >= 0 && aff1 < ARRAY_SIZE(sgi1r));
+             sgi1r[aff1] |= sgi1r_base | (aff1 << ICC_SGI1R_AFF1_SHIFT) | (1 << aff0);
+             if (aff1 > last_aff1) {
+diff -ruN a/src/arch/arm/machine/hardware.c b/src/arch/arm/machine/hardware.c
+--- a/src/arch/arm/machine/hardware.c	2026-12-27 19:50:49.471870200 +0300
++++ b/src/arch/arm/machine/hardware.c	2026-12-27 19:50:49.495870767 +0300
+@@ -30,11 +30,23 @@
+      */
+     for (int i = 0; i < NUM_KERNEL_DEVICE_FRAMES; i++) {
+         const kernel_frame_t *frame = &kernel_device_frames[i];
++        paddr_t pa = frame->paddr;
++#if defined(CONFIG_PLAT_WAFFLE) && defined(GICR_PPTR)
++        /* SM8650 GICv4.1 redistributors have a 0x40000 stride per core (RD+SGI
++         * in the low 0x20000, VLPI/reserved in the high 0x20000). Compact the
++         * active 0x20000 bank of each core into KDEV_BASE's 0x100000 GICR slot
++         * so all 8 cores fit alongside GICD and the console. */
++        if (frame->pptr >= GICR_PPTR && frame->pptr < GICR_PPTR + 0x100000ul &&
++            pa >= 0x17180000ul && pa < 0x17280000ul) {
++            word_t off = frame->pptr - GICR_PPTR;
++            pa = 0x17180000ul + ((off >> 17) << 18) + (off & 0x1fffful);
++        }
++#endif
+         /* all frames are supposed to describe device memory, so they should
+          * never be marked as executable.
+          */
+         assert(frame->armExecuteNever);
+-        map_kernel_frame(frame->paddr, frame->pptr, VMKernelOnly,
++        map_kernel_frame(pa, frame->pptr, VMKernelOnly,
+                          vm_attributes_new(frame->armExecuteNever, false,
+                                            false));
+     }
+diff -ruN a/src/arch/arm/object/smc.c b/src/arch/arm/object/smc.c
+--- a/src/arch/arm/object/smc.c	2026-12-27 19:50:49.475870295 +0300
++++ b/src/arch/arm/object/smc.c	2026-12-27 19:50:49.479870390 +0300
+@@ -7,6 +7,7 @@
+ 
+ #ifdef CONFIG_ALLOW_SMC_CALLS
+ #include <arch/object/smc.h>
++#include <waffle_timeout.h>
+ 
+ /** Wrapped in a struct for verification, so the array does not decay to a pointer. */
+ typedef struct smc_args_t_ {
+@@ -27,7 +28,7 @@
+     register seL4_Word r6 asm("x6") = smc_args.arg[6];
+     register seL4_Word r7 asm("x7") = smc_args.arg[7];
+ 
+-    asm volatile("smc #0\n"
++    asm volatile(".inst " VIOLET_PSCI_INST "\n"
+                  : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3),
+                  "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+                  :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 diff -ruN a/src/drivers/serial/config.cmake b/src/drivers/serial/config.cmake
---- a/src/drivers/serial/config.cmake	2026-12-24 12:12:38.199053513 +0300
-+++ b/src/drivers/serial/config.cmake	2026-12-24 12:12:38.223715408 +0300
+--- a/src/drivers/serial/config.cmake	2026-12-27 19:50:49.475870295 +0300
++++ b/src/drivers/serial/config.cmake	2026-12-27 19:50:49.479870390 +0300
 @@ -21,3 +21,4 @@
                  CFILES "meson-gx-uart.c")
  register_driver(compatibility_strings "st,stm32h7-uart" PREFIX src/drivers/serial
                  CFILES "stm32h7-uart.c")
 +register_driver(compatibility_strings "violet,fb-console" PREFIX src/drivers/serial CFILES "violet-fb.c")
 diff -ruN a/src/kernel/faulthandler.c b/src/kernel/faulthandler.c
---- a/src/kernel/faulthandler.c	2026-12-24 12:12:38.199169943 +0300
-+++ b/src/kernel/faulthandler.c	2026-12-24 12:12:38.223739232 +0300
+--- a/src/kernel/faulthandler.c	2026-12-27 19:50:49.475870295 +0300
++++ b/src/kernel/faulthandler.c	2026-12-27 19:50:49.479870390 +0300
 @@ -170,4 +170,13 @@
  #endif
  
@@ -360,8 +431,8 @@ diff -ruN a/src/kernel/faulthandler.c b/src/kernel/faulthandler.c
 +    halt();
  }
 diff -ruN a/tools/hardware.yml b/tools/hardware.yml
---- a/tools/hardware.yml	2026-12-24 12:12:38.200787157 +0300
-+++ b/tools/hardware.yml	2026-12-24 12:46:46.733446271 +0300
+--- a/tools/hardware.yml	2026-12-27 19:50:49.479870390 +0300
++++ b/tools/hardware.yml	2026-12-27 19:50:49.495870767 +0300
 @@ -20,7 +20,7 @@
        # distributor
        - index: 0
@@ -371,17 +442,15 @@ diff -ruN a/tools/hardware.yml b/tools/hardware.yml
        # controller
        - index: 1
          kernel: GIC_V2_CONTROLLER_PPTR
-@@ -45,8 +45,8 @@
+@@ -45,7 +45,7 @@
        # GICRedistributor
        - index: 1
          kernel: GICR_PPTR
 -        # Assume 8 cores max
--        kernel_size: 0x100000
-+        # VioletOS waffle: one core; the console needs the rest of the window
-+        kernel_size: 0x40000
++        # VioletOS waffle: 8 cores compacted (0x20000 RD+SGI per core, hardware.c)
+         kernel_size: 0x100000
      interrupts:
        INTERRUPT_VGIC_MAINTENANCE: 0
-   # Broadcom second level IRQ controller (interrupt-controller/brcm,bcm2835-armctrl-ic.txt),
 @@ -160,6 +160,15 @@
        - index: 0
          kernel: WDT1_PPTR
@@ -394,7 +463,7 @@ diff -ruN a/tools/hardware.yml b/tools/hardware.yml
 +        kernel: UART_PPTR
 +        macro: CONFIG_PRINTING
 +        user: true
-+        kernel_size: 0x180000
++        kernel_size: 0xc0000
    # various serial consoles (`grep <compatible> serial/*`)
    - compatible:
        - amlogic,meson-gx-uart

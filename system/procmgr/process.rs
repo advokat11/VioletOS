@@ -61,7 +61,7 @@ const OPEN_RUNTIME: u32 = 9;
 /// mapped, for twelve apps from the 32 MiB its kernel memory gives).
 /// (Not 2 MiB there for more processes: with it a browser's render process
 /// ran out of page tables at 250 MiB resident, its layout being sparse.)
-const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board), target_arch = "aarch64")) {
+const APP_KERNEL_BITS: u32 = if cfg!(all(any(moto_board, fogona_board, waffle_board), target_arch = "aarch64")) {
     22
 } else if cfg!(all(large_slices, target_arch = "aarch64")) {
     21

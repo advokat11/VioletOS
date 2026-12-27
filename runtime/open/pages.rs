@@ -30,8 +30,11 @@ pub const BOARD_POOL_BITS_MOTO64: &[u32] =
 pub const BOARD_POOL_BITS_FOGONA: &[u32] = &[28, 29, 27, 27, 29, 29];
 /// A Vulkan image lends 160 MiB of them to the GPU service: 1888 MiB stay.
 pub const BOARD_POOL_BITS_FOGONA_VULKAN: &[u32] = &[28, 29, 26, 25, 29, 29];
+/// OnePlus 12 (SM8650): 2.0 GiB in 6 naturally aligned pieces at 0x900000000
+/// (targets/oneplus-12/waffle_supervisor.h `waffle_pool`).
+pub const BOARD_POOL_BITS_WAFFLE: &[u32] = &[28, 27, 27, 29, 29, 29];
 pub const BOARD_POOL_BITS: [&[u32]; 4] = [&[27, 28], &[28], BOARD_POOL_BITS_MOTO64, BOARD_POOL_BITS_FOGONA];
-const BOARD: usize = if cfg!(fogona_board) {
+const BOARD: usize = if cfg!(any(fogona_board, waffle_board)) {
     3
 } else if !cfg!(moto_board) {
     0
@@ -48,7 +51,13 @@ pub const RUNTIME_CNODE_BITS: u32 = 14;
 /// open_runtime`), or the process manager's (and the host tests').
 pub const CNODE_BITS: u32 = if cfg!(open_runtime) { RUNTIME_CNODE_BITS } else { POOL_CNODE_BITS };
 pub const SLOTS: u32 = 1 << CNODE_BITS;
-pub const POOL_BITS: &[u32] = if cfg!(all(fogona_board, fogona_vulkan)) { BOARD_POOL_BITS_FOGONA_VULKAN } else { BOARD_POOL_BITS[BOARD] };
+pub const POOL_BITS: &[u32] = if cfg!(waffle_board) {
+    BOARD_POOL_BITS_WAFFLE
+} else if cfg!(all(fogona_board, fogona_vulkan)) {
+    BOARD_POOL_BITS_FOGONA_VULKAN
+} else {
+    BOARD_POOL_BITS[BOARD]
+};
 /// First slot handed out dynamically.
 pub const SLOT_DYNAMIC: u32 = 64;
 /// The runtime's heap: the first pool pages (the runtime, pushed apps and
@@ -98,7 +107,7 @@ pub const fn manager_heap_bytes(cnode_bits: u32, pool_pages: usize) -> usize {
 /// holds all metadata, small files, and active write buffers while giving
 /// apps ~192 MiB of RAM.
 pub const FILES_HEAP_PAGES: usize = if cfg!(target_arch = "aarch64") {
-    (if cfg!(fogona_board) { 64 } else if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
+    (if cfg!(any(fogona_board, waffle_board)) { 64 } else if cfg!(moto_board) { 32 } else { 12 }) * MIB_PAGES
 } else {
     0
 };

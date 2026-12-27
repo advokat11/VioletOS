@@ -18,7 +18,7 @@ pub const WINDOW: usize = 0x1_0000;
 /// MAX_APPS). Up to 32 on the Moto G Play: 32 x 4 MiB slices carved from
 /// PM_SLOT_KERNEL (64 MiB) + PM_SLOT_KERNEL2..4 (32 + 16 + 16 MiB), with pool
 /// and view page tables isolated in PM_SLOT_TABLES (8 MiB).
-pub const SLOTS: usize = if cfg!(fogona_board) { 32 } else { 12 };
+pub const SLOTS: usize = if cfg!(any(fogona_board, waffle_board)) { 32 } else { 12 };
 
 // ---- boot ----
 /// The runtime's heap: answered with `value` = app slots made (kernel

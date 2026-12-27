@@ -1,0 +1,141 @@
+#pragma once
+/* OnePlus 12 (SM8650 / "waffle") supervisor helpers, parallel to fogona_supervisor.h.
+ *
+ * Keeps board-specific pool allocation, IRQ binding, and display/USB wiring out of
+ * system/supervisor/supervisor.c. Included only when -DVIOLET_WAFFLE is defined.
+ */
+
+enum {
+  WAFFLE_USB_GIC_IRQ = 165, /* DWC3 ssusb@a600000 GIC SPI 0x85 + 32 */
+  WAFFLE_USB_SLOT_IRQ = 2,
+  WAFFLE_USB_SLOT_NOTE = 3,
+  WAFFLE_USB_IRQ_BADGE = 1u << 24,
+  WAFFLE_DIAG_VA = 0x0c0f0000u,
+  WAFFLE_DIAG_USB_VA = 0x4912d000u,
+  WAFFLE_DIAG_MAGIC = 0x57414644u, /* "WAFD" */
+};
+
+#ifdef WAFFLE_USB
+static seL4_CPtr waffle_usb_irq_handler;
+static volatile unsigned *waffle_diag;
+static unsigned waffle_prev_fault[8];
+#endif
+
+/* 2.0 GiB Open Runtime app RAM pool in 6 naturally aligned power-of-two pieces
+ * matching runtime/open/pages.rs BOARD_POOL_BITS_WAFFLE:
+ *   0: 0x900000000 (256 MiB, 28)
+ *   1: 0x910000000 (128 MiB, 27)
+ *   2: 0x918000000 (128 MiB, 27)
+ *   3: 0x920000000 (512 MiB, 29)
+ *   4: 0x940000000 (512 MiB, 29)
+ *   5: 0x960000000 (512 MiB, 29)
+ * Strictly ascending above all other OnePlus 12 device untypeds. */
+static const struct {
+  seL4_Word pa;
+  unsigned bits;
+} waffle_pool[] = {
+  {0x900000000ull, 28},
+  {0x910000000ull, 27},
+  {0x918000000ull, 27},
+  {0x920000000ull, 29},
+  {0x940000000ull, 29},
+  {0x960000000ull, 29},
+};
+
+static inline void waffle_give_pool(void) {
+  for (unsigned i = 0; i < sizeof(waffle_pool) / sizeof(*waffle_pool); i++)
+    give_pm(PM_SLOT_POOL + i, device_untyped(waffle_pool[i].pa, waffle_pool[i].bits));
+}
+
+#ifdef WAFFLE_USB
+/* Bind DWC3 GIC SPI 0x85 (INTID 165) to USB_DIAG's notification so usb_service.rs
+ * blocks on IRQ instead of spinning in a poll loop. */
+static inline void waffle_usb_irq(void) {
+  if (!procs[USB_DIAG].task.pd) return;
+  seL4_CPtr note = create(ram, seL4_NotificationObject);
+  seL4_CPtr badged = next_slot++, irq = next_slot++;
+  check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH,
+                        seL4_CapInitThreadCNode, note, SEL4_DEPTH,
+                        seL4_AllRights, WAFFLE_USB_IRQ_BADGE));
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+  unsigned usb_core = service_core(SERVICE_CORE_STORAGE, (unsigned)boot->numNodes);
+  seL4_Error err = seL4_IRQControl_GetTriggerCore(
+      seL4_CapIRQControl, WAFFLE_USB_GIC_IRQ, 0,
+      seL4_CapInitThreadCNode, irq, SEL4_DEPTH, usb_core);
+#else
+  seL4_Error err = seL4_IRQControl_GetTrigger(
+      seL4_CapIRQControl, WAFFLE_USB_GIC_IRQ, 0,
+      seL4_CapInitThreadCNode, irq, SEL4_DEPTH);
+#endif
+  if (!err) {
+    waffle_usb_irq_handler = irq;
+    if (!seL4_IRQHandler_SetNotification(irq, badged)) {
+      check(seL4_CNode_Copy(procs[USB_DIAG].task.caps, WAFFLE_USB_SLOT_IRQ, CAP_BITS,
+                            seL4_CapInitThreadCNode, irq, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_CNode_Copy(procs[USB_DIAG].task.caps, WAFFLE_USB_SLOT_NOTE, CAP_BITS,
+                            seL4_CapInitThreadCNode, note, SEL4_DEPTH, seL4_CanRead));
+    }
+  }
+}
+
+/* Read-only supervisor/fault telemetry page exposed to USB_DIAG at 0x4912d000. */
+static inline void waffle_diag_init(void) {
+  if (!procs[USB_DIAG].task.pd) return;
+  seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(frame, &bootstrap, WAFFLE_DIAG_VA, seL4_AllRights);
+  map_shared(frame, &procs[USB_DIAG].task, WAFFLE_DIAG_USB_VA, seL4_CanRead);
+  waffle_diag = (volatile unsigned *)(unsigned long)WAFFLE_DIAG_VA;
+  for (unsigned i = 0; i < 1024; i++) waffle_diag[i] = 0;
+  waffle_diag[0] = WAFFLE_DIAG_MAGIC;
+}
+
+static inline void waffle_diag_save_fault(unsigned who, unsigned label,
+                                          unsigned mr0, unsigned mr1,
+                                          unsigned mr2, unsigned mr3,
+                                          unsigned gen, unsigned now_ticks) {
+  waffle_prev_fault[0] = who;
+  waffle_prev_fault[1] = label;
+  waffle_prev_fault[2] = mr0;
+  waffle_prev_fault[3] = mr1;
+  waffle_prev_fault[4] = mr2;
+  waffle_prev_fault[5] = mr3;
+  waffle_prev_fault[6] = gen;
+  waffle_prev_fault[7] = now_ticks;
+}
+
+static inline void waffle_diag_update(unsigned gen, unsigned n_faults, unsigned r4,
+                                      unsigned tk_on, unsigned now_ticks) {
+  volatile unsigned *d = waffle_diag;
+  if (!d) return;
+  d[0] = WAFFLE_DIAG_MAGIC;
+  d[1] = gen;
+  d[2] = (unsigned)boot->numNodes;
+  d[3] = n_faults;
+  d[4] = r4;
+  for (unsigned i = 0; i < 6; i++) d[5 + i] = last_fault[i];
+  for (unsigned i = 0; i < 4; i++) d[11 + i] = open_setup[i];
+  for (unsigned i = 0; i < 6; i++) d[15 + i] = open_fault[i];
+  d[21] = procs[PROCMGR].task.cap_bits;
+  d[22] = procs[OPEN_RT].task.cap_bits;
+  d[23] = tk_on;
+  d[24] = now_ticks;
+  d[25] = ((volatile unsigned *)LANE_BASE)[1021];
+  for (unsigned i = 0; i < 8; i++) {
+    unsigned lane = TOUCH + i;
+    if (lane <= PACKAGES)
+      d[26 + i] = ((volatile unsigned *)(uintptr_t)(LANE_BASE + (lane - TOUCH) * PAGE))[1020];
+    else
+      d[26 + i] = 0;
+  }
+  if (procs[TOUCH].package) {
+    volatile unsigned *ring = (volatile unsigned *)(unsigned long)TOUCH_RING_VA;
+    for (unsigned i = 0; i < 4; i++) d[34 + i] = ring[i];
+  }
+  if (pm_status_view) {
+    volatile unsigned *pm = (volatile unsigned *)PM_STATUS_VIEW;
+    for (unsigned i = 0; i < 6; i++) d[38 + i] = pm[i];
+  }
+  for (unsigned i = 0; i < 8; i++) d[44 + i] = waffle_prev_fault[i];
+  __sync_synchronize();
+}
+#endif

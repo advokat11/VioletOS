@@ -9,12 +9,13 @@ mod usb;
 use usb::PAGE;
 
 /// Address, length, whether the computer may write (system/supervisor/supervisor.c maps them).
-pub const WINDOWS: [(u32, u32, bool); 8] = [
+pub const WINDOWS: [(u32, u32, bool); 9] = [
     (0x4910_0000, 0x1_1000, true),   // installs (tools/emulator_push.py)
     (0x4912_0000, 0x2000, true),     // touches for Display
     (0x4912_2000, 0x1000, false),    // what Display took
     (0x4912_4000, 0x1000, true),     // commands for the Open Runtime: the header
     (0x4912_8000, 0x5000, false),    // its state and answers
+    (0x4912_d000, 0x1000, false),    // supervisor/fault diagnostics (WAFFLE_DIAG)
     (0x4913_0000, 0x1_0000, false),  // its log and long answers
     (0x4914_0000, 0x1_0000, true),   // the commands
     (0x7945_0000, 720 * 1600 * 4, false), // the screen
@@ -115,15 +116,40 @@ pub fn run() -> ! {
     }
     extern "C" {
         fn yield_cpu();
+        fn irq_ack(cap: u32) -> i32;
+        fn worker_wait_badge(cap: u32) -> u32;
+        fn worker_poll_badge(cap: u32) -> u32;
     }
+    const USB_SLOT_IRQ: u32 = 2;
+    const USB_SLOT_NOTE: u32 = 3;
     let mut p = Phone(per_ms);
     let mut u = usb::Usb::new(usb::Regs { core: 0x0a60_0000, gcc: 0x0a63_9000 });
     while !u.start(&mut p) { unsafe { delay_ms(1000) } }
+    // Self-prove bound DWC3 IRQ (GIC SPI 0x85 / INTID 165, waffle_supervisor.h) on real traffic
+    // before blocking on it; fall back to polling if the line never delivers.
+    let irq_cap = unsafe { irq_ack(USB_SLOT_IRQ) == 0 };
+    let mut irq_live = false;
+    u.found[14] = u32::from(irq_cap);
     let (mut seen, mut last) = (0, now());
     loop {
         u.poll(&mut p);
         if u.events != seen { (seen, last) = (u.events, now()); }
-        // In the middle of something: only let others run. Else look every 2 ms.
-        if now().wrapping_sub(last) < 20 * per_ms { unsafe { yield_cpu() } } else { unsafe { delay_ms(2) } }
+        if irq_live {
+            unsafe {
+                let _ = irq_ack(USB_SLOT_IRQ);
+                let _ = worker_wait_badge(USB_SLOT_NOTE);
+            }
+        } else {
+            if irq_cap && unsafe { worker_poll_badge(USB_SLOT_NOTE) } != 0 {
+                irq_live = true;
+                u.found[14] = u32::from(irq_cap) | (1 << 1);
+            }
+            if now().wrapping_sub(last) < 20 * per_ms {
+                // In the middle of something: only let others run. Else look every 2 ms.
+                unsafe { yield_cpu() }
+            } else {
+                unsafe { delay_ms(2) }
+            }
+        }
     }
 }

@@ -77,6 +77,52 @@ second_core:                        // сюда PSCI CPU_ON приводит б�
     ldp     x6, x7, [x8, #48]
     b       enter_kernel
 
+    .globl smp_secondary
+smp_secondary:                      // SMP: x0 = logical core ID (1..7), MMU/caches off
+    msr     daifset, #0xf
+    and     x19, x0, #7
+    adrp    x20, waffle_smp_boot
+    add     x20, x20, :lo12:waffle_smp_boot
+    add     x21, x20, #0x80
+    add     x21, x21, x19, lsl #6
+    mrs     x9, CurrentEL
+    lsr     x9, x9, #2
+    str     x9, [x21, #0x08]
+    mrs     x10, mpidr_el1
+    str     x10, [x21, #0x10]
+    mrs     x11, midr_el1
+    str     x11, [x21, #0x18]
+    dsb     sy
+    ldp     x12, x13, [x20, #0x00]  // mair, tcr
+    ldp     x14, x15, [x20, #0x10]  // ttbr0, ttbr1
+    msr     cntp_ctl_el0, xzr
+    msr     cntv_ctl_el0, xzr
+    msr     mair_el1, x12
+    msr     tcr_el1, x13
+    msr     ttbr0_el1, x14
+    msr     ttbr1_el1, x15
+    isb
+    tlbi    vmalle1
+    ic      iallu
+    dsb     sy
+    isb
+    movz    x9, #0x30d0, lsl #16
+    movk    x9, #0x1805             // I, C, M
+    msr     sctlr_el1, x9
+    isb
+    mov     x9, #1
+    str     x9, [x21, #0x00]
+    dc      civac, x21
+    dsb     sy
+    msr     tpidr_el1, x19
+    isb
+    ldp     x0, x1, [x20, #0x28]    // ui_p, ui_end
+    ldp     x2, x3, [x20, #0x38]    // pv_off, ui_entry
+    mov     x4, #0
+    mov     x5, #0
+    ldr     x6, [x20, #0x20]        // k_entry
+    br      x6
+
     .globl enter_kernel
 enter_kernel:                       // x0..x5 — аргументы seL4, x6 — вход, x7 — MAIR,TCR,TTBR0,TTBR1
     ldp     x9, x10, [x7]

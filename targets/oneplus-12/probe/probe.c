@@ -100,11 +100,11 @@ static u64 smc(u64 fn, u64 a, u64 b) {
         "x15", "x16", "x17", "memory");
     return x0;
 }
-#if defined(SEL4_LOADER) && defined(FAST_CORE)
-/* seL4 работает на одном ядре. ABL запускает нас на ядре 0 (Cortex-A520), оно медленное:
- * включаем FAST_CORE (MPIDR) и отдаём seL4 ему, а своё выключаем. MMU и D-кеш здесь
- * выключены, поэтому args сразу видны второму ядру в памяти. */
+#if defined(SEL4_LOADER) && (defined(FAST_CORE) || (defined(VIOLET_CORES) && VIOLET_CORES > 1))
+/* seL4 работает на одном ядре (FAST_CORE) или на всех VIOLET_CORES ядрах (SMP).
+ * MMU и D-кеш здесь выключены, поэтому аргументы сразу видны другим ядрам в памяти. */
 void second_core(void);
+void smp_secondary(void);
 static u64 cpu_on(u64 mpidr, u64 entry, u64 context) {
     register u64 x0 __asm__("x0") = 0xc4000003;      /* PSCI CPU_ON */
     register u64 x1 __asm__("x1") = mpidr;
@@ -139,11 +139,16 @@ static int starts(const char *a, const char *b) {
 }
 
 #ifdef VIOLET
-/* 1: окно целиком внутри одной области памяти и ни один резерв с адресом его не задевает. */
+/* 1: окно 1 ГиБ (0x8c0000000) и пул 2 ГиБ+ (0x900000000..0x988000000) целиком в RAM и без резервов. */
 static int window_ok;
 static void check_window(int reserved, u64 a, u64 n) {
     static int hit;
-    u64 lo = 0x40000000ul + WAFFLE_SHIFT, hi = lo + 0x40000000ul;
+    u64 lo = 0x40000000ul + WAFFLE_SHIFT;
+#ifdef PROBE_QEMU
+    u64 hi = lo + 0x40000000ul;
+#else
+    u64 hi = 0x98c000000ul;
+#endif
     if (reserved && a < hi && a + n > lo) hit = 1;
     if (!reserved && a <= lo && a + n >= hi) window_ok = 1;
     if (hit) window_ok = 0;
@@ -288,6 +293,26 @@ static void fill_window(void) {
 #endif
 static int overlaps(u64 a, u64 b) { return a < KRAM_PA + KRAM_SIZE && b > KRAM_PA; }
 
+struct waffle_smp_cpu {
+    volatile u64 ready, el, mpidr, midr;
+    u64 pad[4];
+};
+struct waffle_smp_handoff {
+    u64 mair, tcr, ttbr0, ttbr1, k_entry, ui_p, ui_end, pv_off, ui_entry;
+    u64 pad[7];
+    struct waffle_smp_cpu cpus[8];
+};
+_Static_assert(sizeof(struct waffle_smp_cpu) == 64, "waffle_smp_cpu must be 64B");
+_Static_assert(__builtin_offsetof(struct waffle_smp_handoff, cpus) == 0x80, "cpus offset");
+struct waffle_smp_handoff waffle_smp_boot __attribute__((aligned(64)));
+
+#if defined(VIOLET_CORES) && VIOLET_CORES > 1
+/* Matches targets/oneplus-12/sel4/board.dts BIG_FIRST order. */
+static const u64 waffle_mpidr[8] = {
+    0x0ul, 0x600ul, 0x500ul, 0x400ul, 0x700ul, 0x300ul, 0x200ul, 0x100ul,
+};
+#endif
+
 static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     if (overlaps(img0, img1)) die("loader sits in the kernel's RAM");
     if (overlaps(fdt, fdt + be32((const u8 *)fdt + 4))) die("device tree sits in the kernel's RAM");
@@ -340,7 +365,33 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     touch_bring_up();
 #endif
     puts_("loader: entering seL4\n");
-#ifdef FAST_CORE
+#if defined(VIOLET_CORES) && VIOLET_CORES > 1
+    waffle_smp_boot.mair = MAIR;
+    waffle_smp_boot.tcr = tcr;
+    waffle_smp_boot.ttbr0 = (u64)lo0;
+    waffle_smp_boot.ttbr1 = (u64)hi0;
+    waffle_smp_boot.k_entry = entry;
+    waffle_smp_boot.ui_p = ROOT_PA;
+    waffle_smp_boot.ui_end = root_end;
+    waffle_smp_boot.pv_off = ROOT_PA - ROOT_VA;
+    waffle_smp_boot.ui_entry = ROOT_VA;
+    for (u64 i = 0; i < 8; i++) waffle_smp_boot.cpus[i].ready = 0;
+    cache((u64)&waffle_smp_boot, (u64)&waffle_smp_boot + sizeof(waffle_smp_boot), 1);
+    __asm__ volatile("dsb sy" ::: "memory");
+    kv("smp: cores=", (u64)VIOLET_CORES);
+    for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+        u64 r = cpu_on(waffle_mpidr[i], (u64)smp_secondary, i);
+        if (r) { kv("smp: cpu_on idx=", i); kv("smp: err=", r); die("psci_cpu_on failed"); }
+    }
+    u64 hz = freq(), t0 = now();
+    for (u64 i = 1; i < (u64)VIOLET_CORES; i++) {
+        while (!waffle_smp_boot.cpus[i].ready) {
+            if (now() - t0 > 2 * hz) { kv("smp: timeout idx=", i); die("smp secondary timeout"); }
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    puts_("smp: all cores ready\n");
+#elif defined(FAST_CORE)
     static u64 args[8];
     args[0] = ROOT_PA; args[1] = root_end; args[2] = ROOT_PA - ROOT_VA; args[3] = ROOT_VA;
     args[4] = args[5] = 0; args[6] = (u64)entry; args[7] = (u64)regs;

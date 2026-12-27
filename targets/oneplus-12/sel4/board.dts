@@ -9,27 +9,45 @@
         seL4,kernel-devices = &gic, &timer, &console;
         stdout-path = &console;
     };
+    /* BIG-first logical->MPIDR map matching Fogona's runtime/open/cores.rs
+     * (BIG_FIRST=true):
+     *   0 = 0x0   (A520, ABL boot core: Supervisor, Power, Audio)
+     *   1 = 0x600 (A720+: Open Runtime + IPC services)
+     *   2 = 0x500 (A720+: Display + app family)
+     *   3 = 0x400 (A720: Touch + app family)
+     *   4 = 0x700 (Cortex-X4 Prime: foreground app)
+     *   5 = 0x300 (A720: Storage, USB_DIAG, Camera + bg apps)
+     *   6 = 0x200 (A720: Radio + bg apps)
+     *   7 = 0x100 (A520: bg apps / idle)
+     * seL4's gicr_locate_interface matches each core's MPIDR via GICR_TYPER. */
     cpus {
         #address-cells = <2>;
         #size-cells = <0>;
-        cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x0>; };
+        cpu@0   { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x0>; };
+        cpu@600 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x600>; };
+        cpu@500 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x500>; };
+        cpu@400 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x400>; };
+        cpu@700 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x700>; };
+        cpu@300 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x300>; };
+        cpu@200 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x200>; };
+        cpu@100 { device_type = "cpu"; compatible = "arm,cortex-a55"; enable-method = "psci"; reg = <0x0 0x100>; };
     };
     psci { compatible = "arm,psci-1.0"; method = "smc"; };
-    /* Полоса экрана ядра: строки 1600..1872 буфера 1440x3168 ARGB. */
+    /* Полоса экрана ядра: 4 строки (768 КиБ) буфера 1440x3168 ARGB. */
     console: fb-console@d59ca000 {
         compatible = "violet,fb-console";
-        reg = <0x0 0xd59ca000 0x0 0x180000>;
+        reg = <0x0 0xd59ca000 0x0 0xc0000>;
     };
     memory@ac000000 {
         device_type = "memory";
         reg = <0x0 0xac000000 0x0 0x03000000>;
     };
-    /* seL4 работает на ядре 7 (загрузчик, FAST_CORE): его редистрибьютор 17180000 + 7 * 40000. */
+    /* GICR compacted to 8 x 0x20000 = 0x100000 in src/arch/arm/machine/hardware.c. */
     gic: interrupt-controller@17100000 {
         compatible = "arm,gic-v3";
         #interrupt-cells = <3>;
         interrupt-controller;
-        reg = <0x0 0x17100000 0x0 0x10000>, <0x0 0x17340000 0x0 0x40000>;
+        reg = <0x0 0x17100000 0x0 0x10000>, <0x0 0x17180000 0x0 0x100000>;
     };
     timer: timer {
         compatible = "arm,armv8-timer";

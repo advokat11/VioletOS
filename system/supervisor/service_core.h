@@ -44,6 +44,15 @@
 enum { SERVICE_CORE_STORAGE = 5, SERVICE_CORE_RADIO = 6, SERVICE_CORE_RUNTIME = 1,
        SERVICE_CORE_DISPLAY = 2, SERVICE_CORE_TOUCH = 3,
        SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 8 };
+#elif defined(VIOLET_WAFFLE)
+// OnePlus 12 (SM8650) BIG-first order (targets/oneplus-12/sel4/board.dts):
+//   0=A520 (Supervisor, Power, Audio), 1=A720+ (Open Runtime + IPC services),
+//   2=A720+ (Display + family), 3=A720 (Touch + family),
+//   4=Cortex-X4 Prime (foreground app), 5=A720 (Storage, USB_DIAG, Camera),
+//   6=A720 (Radio/Wi-Fi), 7=A520 (background apps / idle).
+enum { SERVICE_CORE_STORAGE = 5, SERVICE_CORE_RADIO = 6, SERVICE_CORE_RUNTIME = 1,
+       SERVICE_CORE_DISPLAY = 2, SERVICE_CORE_TOUCH = 3,
+       SERVICE_CORES_NEEDED = 4, SERVICE_RUNTIME_CORES_NEEDED = 8 };
 #else
 enum { SERVICE_CORE_STORAGE = 2, SERVICE_CORE_RADIO = 3, SERVICE_CORE_RUNTIME = 0,
        SERVICE_CORE_DISPLAY = 0, SERVICE_CORE_TOUCH = 0,

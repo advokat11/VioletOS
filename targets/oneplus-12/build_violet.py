@@ -59,7 +59,10 @@ def main():
     ap.add_argument("--usb", action="store_true", help="для разработки: компьютер видит по USB журнал и экран, ставит и запускает программы")
     ap.add_argument("--usb-try", action="store_true", help="только проверить USB из загрузчика")
     ap.add_argument("--skip-apps", action="store_true", help="взять готовый initfs.cpio")
+    ap.add_argument("--cores", type=int, default=8, help="число ядер seL4 SMP (1..8)")
     a = ap.parse_args()
+    if not 1 <= a.cores <= 8: sys.exit("--cores must be 1..8")
+    os.environ["VIOLET_CORES"] = str(a.cores)
     if a.usb: os.environ["VIOLET_WAFFLE_USB"] = "mailbox" if a.qemu else "phone"
     out = B / ("oneplus-12-violet-qemu" if a.qemu else "oneplus-12-violet"); out.mkdir(parents=True, exist_ok=True)
     shift, panel, kram = (0x40000000, 0x50000000, 0x6a000000) if a.qemu else (0x880000000, 0xd5100000, 0xac000000)
@@ -69,14 +72,18 @@ def main():
         apps = subprocess.Popen([sys.executable, REPO / "tools/build_initfs.py", initfs, "--arch", "aarch64"], cwd=REPO)
 
     # Как qemu64-memory.dts; образ ядра и супервизор остаются в проверенном месте.
-    ram = [(kram, 0x01000000)] + [(pa + shift, n) for pa, n in ((0x41300000, 0xd00000), (0x42700000, 0x1500000), (0x70000000, 0x8000000))]
+    # На телефоне добавляем 128 + 64 МиБ в 0x980000000..0x98c000000:
+    # 0x988000000 (64 МиБ) -> OPEN_KERNEL_BITS=26 (16 слотов);
+    # 0x980000000 (128 МиБ) -> PROCMGR_BITS=20 (32 МиБ) + KERNEL2..4 (32+16+16) + TABLES (8).
+    extra_ram = [] if a.qemu else [(0x980000000, 0x08000000), (0x988000000, 0x04000000)]
+    ram = [(kram, 0x01000000)] + [(pa + shift, n) for pa, n in ((0x41300000, 0xd00000), (0x42700000, 0x1500000), (0x70000000, 0x8000000))] + extra_ram
     cells = "\n               ".join(f"0x{pa >> 32:x} 0x{pa & 0xffffffff:08x} 0x0 0x{n:08x}" for pa, n in ram)
 
     def dts(text):
         text, n = re.subn(r"(memory@\w+ \{\s*device_type = \"memory\";\s*reg = )<[^>]*>", rf"\1<{cells}>", text)
         assert n == 1
         return text
-    src, k = base.kernel(out, a.qemu, a.seconds, dts)
+    src, k = base.kernel(out, a.qemu, a.seconds, dts, cores=a.cores)
     base.no_fp(k / "kernel.elf")
 
     import violet_arch, violet_build_cas as cas, violet_toolchain as tc
@@ -93,7 +100,7 @@ def main():
               "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic", "-ffunction-sections", "-fdata-sections",
               *cas.c_remap_flags(REPO, out)]
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
-    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=1", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
+    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
                *([] if a.qemu else ["-DWAFFLE_TOUCH"]), *(["-DWAFFLE_USB"] if a.usb else [])]
     run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
@@ -153,7 +160,8 @@ def main():
     script = (HERE / "probe/link.ld").read_text()
     if script.count(". = 0;") != 1: sys.exit("link.ld: нет начального адреса")
     (out / "moved.ld").write_text(script.replace(". = 0;", f". = {MOVED:#x};"))
-    link = [*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", f"-DFAST_CORE={0x1 if a.qemu else 0x700:#x}ul", "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
+    fast_core = [f"-DFAST_CORE={0x1 if a.qemu else 0x700:#x}ul"] if a.cores == 1 else []
+    link = [*base.CC, *touch, *(["-DPROBE_QEMU"] if a.qemu else []), "-DSEL4_LOADER", f"-DVIOLET_CORES={a.cores}", *fast_core, "-DVIOLET", f"-DWAFFLE_SHIFT={shift:#x}ul", "-DWDT_ENABLE=3",
             "-Wl,--build-id=none", HERE / "probe/head.S", HERE / "probe/probe.c", "payload.S"]
     run([*link, f"-Wl,-T,{HERE / 'probe/link.ld'}", "-o", "loader.elf"])
     run([*link, f"-Wl,-T,{out / 'moved.ld'}", "-o", "moved.elf"])

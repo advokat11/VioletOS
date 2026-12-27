@@ -7,7 +7,7 @@
 
 #ifdef CONFIG_PRINTING
 #include "violet-font.h"
-enum { FB_W = 1440, GW = 16, GH = 32, ROWS = 8, LEFT = 32 };
+enum { FB_W = 1440, GW = 16, GH = 32, ROWS = 4, LEFT = 32 };
 static uint32_t cx, cy;
 
 /* Последние строки: при остановке ядра повторяются крупно. */
@@ -38,11 +38,11 @@ static void remember(unsigned char c)
 void violet_fb_big(void)
 {
     volatile uint32_t *fb = (volatile uint32_t *)UART_PPTR;
-    for (uint32_t i = 0; i < 0x180000 / 4; i++) {
+    for (uint32_t i = 0; i < 0xc0000 / 4; i++) {
         fb[i] = violet_alive ? 0xff106030u : 0xff7a1020u;   /* зелёный: плановое завершение */
     }
     /* Снизу вверх: самая новая строка в самом низу, длинные занимают два ряда. */
-    int row = 3;
+    int row = 1;
     for (uint32_t k = 0; k < HIST && row >= 0; k++) {
         uint32_t l = (hcur + HIST - k) % HIST;
         if (!hlen[l]) {

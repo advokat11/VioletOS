@@ -22,7 +22,7 @@ extern bool touch_sample_inject(unsigned *x, unsigned *y, bool *down, bool *any_
                                 unsigned *slot_words, unsigned max_slots);
 extern bool touch_irq_still_low(void);
 #endif
-#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA) && !defined(VIOLET_WAFFLE)
 extern bool touch_irq_dbl_mode(void);
 extern void touch_irq_take_signals(bool *touch_wake, bool *shm_wake);
 #endif
@@ -112,7 +112,7 @@ void touch_task(void) {
     if (!error[0] && ring[0] == RING_GIVEN)
         watchdog_heartbeat(&ring[HEARTBEAT]);
 #endif
-#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA) && !defined(VIOLET_WAFFLE)
     irq = !error[0] && touch_irq_dbl_mode() && ring[0] == RING_GIVEN && touch_irq_start() && !seL4_IRQHandler_Ack(IRQ_SLOT);
 #else
     irq = !error[0] && ring[0] == RING_GIVEN && touch_irq_start() && !seL4_IRQHandler_Ack(IRQ_SLOT);
@@ -139,7 +139,7 @@ void touch_task(void) {
         watchdog_progress();
         bool handled_note = false;
         if (irq && (badge & IRQ_BADGE)) {
-#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA)
+#if defined(VIOLET_QEMU) && !defined(VIOLET_MOTO) && !defined(VIOLET_FOGONA) && !defined(VIOLET_WAFFLE)
             if (touch_irq_dbl_mode()) {
                 handled_note = true;
                 ring[3] = ring[3] + 1;

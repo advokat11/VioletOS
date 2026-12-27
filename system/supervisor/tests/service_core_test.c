@@ -9,7 +9,7 @@ int main(void) {
     assert(service_core(SERVICE_CORE_STORAGE, cores) == 0);
     assert(service_core(SERVICE_CORE_RADIO, cores) == 0);
   }
-#ifdef VIOLET_FOGONA
+#if defined(VIOLET_FOGONA) || defined(VIOLET_WAFFLE)
   // The Moto G Play's eight: the Cortex-A53s 5 and 6, leaving the A73s 2-4
   // to the app in front; with too few cores, core 0.
   assert(service_core(SERVICE_CORE_STORAGE, 8) == 5);

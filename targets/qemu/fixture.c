@@ -182,6 +182,7 @@ unsigned spi_read(unsigned offset) {
 /* Interrupt line in the fixture (GIC INTID 33, PL011 UART0): enabled when the
    host sets test[15] == "DBL1" (VSHM doorbell mode); legacy polled serial
    tests leave test[15] == 0 so behavior stays unchanged. */
+#if !(defined(VIOLET_WAFFLE) && defined(WAFFLE_TOUCH))
 bool touch_irq_dbl_mode(void) { return test[15] == DBL_MAGIC; }
 void touch_irq_take_signals(bool *touch_wake, bool *shm_wake) {
     *touch_wake = dbl_saw_touch;
@@ -222,3 +223,4 @@ void touch_irq_stop(void) {
         uart[17] = 0x7ffu;
     }
 }
+#endif

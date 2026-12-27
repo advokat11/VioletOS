@@ -35,7 +35,7 @@ pub fn background(app: usize, cores: u32) -> u32 {
 /// and 3, and background apps on the A53s 5-7. On core 1 alone, Ladybird's
 /// browser, renderer, GPU, network and image processes took turns on one
 /// core while three A73s idled, and this process answered them from an A53.
-pub const BIG_FIRST: bool = cfg!(fogona_board);
+pub const BIG_FIRST: bool = cfg!(any(fogona_board, waffle_board));
 
 /// The app in front's core: 1, or 4 on a big-first CPU with all eight
 /// cores (this process has the A73 1 there).

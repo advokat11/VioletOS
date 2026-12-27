@@ -198,6 +198,7 @@ int page_invalidate(unsigned cap, unsigned start, unsigned end) {
 void worker_wait(unsigned cap) { seL4_Wait(cap, 0); }
 // Waiting on a notification preserves the server caller reply capability.
 unsigned worker_wait_badge(unsigned cap) { seL4_Word badge = 0; seL4_Wait(cap, &badge); return (unsigned)badge; }
+unsigned worker_poll_badge(unsigned cap) { seL4_Word badge = 0; seL4_Poll(cap, &badge); return (unsigned)badge; }
 // Display: write part of its scanout (mapped cached) back to memory, where
 // the display engine reads it. `cap` is its own VSpace; the kernel refuses a
 // range across a frame, so the caller cleans one frame at a time.

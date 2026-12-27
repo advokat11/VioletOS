@@ -15,7 +15,7 @@ CC = [HERE / "bin/clang", "-O2", "-ffreestanding", "-nostdlib", "-static", "-fno
       "-mstrict-align", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
 
 
-def kernel(out, qemu, seconds, edit_dts=lambda text: text):
+def kernel(out, qemu, seconds, edit_dts=lambda text: text, cores=1):
     src = out / "upstream"
     patches = [REPO / "kernel/sel4/aarch64/linux-svc.patch", REPO / "kernel/sel4/aarch64/ellis-timer.patch",
                HERE / "sel4/kernel.patch"]
@@ -50,8 +50,8 @@ def kernel(out, qemu, seconds, edit_dts=lambda text: text):
     env = {**os.environ, "PATH": f"{HERE / 'bin'}:{B / 'venv/bin'}:{os.environ['PATH']}", "CMAKE_POLICY_VERSION_MINIMUM": "3.5"}
     opts = dict(KernelPlatform="waffle", KernelSel4Arch="aarch64", KernelIsMCS="OFF", KernelPrinting="ON",
                 KernelDebugBuild="OFF", KernelVerificationBuild="OFF", KernelIRQReporting="ON", KernelColourPrinting="OFF",
-                KernelArmExportVCNTUser="ON", KernelArmExportPTMRUser="OFF", KernelAllowSMCCalls="OFF",
-                KernelMaxNumNodes="1", KernelRootCNodeSizeBits="16", KernelArmHypervisorSupport="OFF")
+                KernelArmExportVCNTUser="ON", KernelArmExportPTMRUser="OFF", KernelAllowSMCCalls="ON",
+                KernelMaxNumNodes=str(cores), KernelRootCNodeSizeBits="16", KernelArmHypervisorSupport="OFF")
     subprocess.run(["cmake", "-GNinja", "-S", src, "-B", k, f"-DCMAKE_TOOLCHAIN_FILE={src / 'llvm.cmake'}",
                     "-DTRIPLE=aarch64-none-elf", f"-DPYTHON3={B / 'venv/bin/python3'}",
                     *[f"-D{a}={b}" for a, b in opts.items()]], env=env, check=True, stdout=subprocess.DEVNULL)
