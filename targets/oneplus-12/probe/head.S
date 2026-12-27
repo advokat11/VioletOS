@@ -43,6 +43,24 @@ entry:
     b       4b
 
 fault:
+#ifdef SEL4_LOADER
+    adrp    x3, m3_guard
+    add     x3, x3, :lo12:m3_guard
+    ldr     x4, [x3]
+    cbz     x4, 9f
+    str     xzr, [x3]
+    adrp    x3, m3_fault
+    add     x3, x3, :lo12:m3_fault
+    mrs     x4, esr_el1
+    str     x4, [x3]
+    mrs     x4, elr_el1
+    add     x4, x4, #4
+    msr     elr_el1, x4
+    movz    x0, #0xbeef
+    movk    x0, #0xdead, lsl #16
+    eret
+9:
+#endif
     adrp    x5, _stack_top
     add     x5, x5, :lo12:_stack_top
     mov     sp, x5
@@ -60,6 +78,21 @@ fault:
     b       4b
 
 #ifdef SEL4_LOADER
+    .globl m3_safe_rd32
+m3_safe_rd32:                       // x0 = pa -> w0 = val (0xdeadbeef on fault), m3_fault = esr
+    adrp    x1, m3_guard
+    add     x1, x1, :lo12:m3_guard
+    adrp    x2, m3_fault
+    add     x2, x2, :lo12:m3_fault
+    str     xzr, [x2]
+    mov     x3, #1
+    str     x3, [x1]
+    dsb     sy
+    ldr     w0, [x0]
+    dsb     sy
+    str     xzr, [x1]
+    ret
+
     .globl second_core
 second_core:                        // сюда PSCI CPU_ON приводит быстрое ядро; x0 = u64[8] для enter_kernel
     msr     daifset, #0xf

@@ -102,7 +102,7 @@ def main():
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
-               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER"]), *(["-DWAFFLE_USB"] if a.usb else [])]
+               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS"]), *(["-DWAFFLE_USB"] if a.usb else [])]
     run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
 
     from firmware import prepare
@@ -117,7 +117,8 @@ def main():
         run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",
                         touch_backend=None if a.qemu else HERE / "touch.rs",
-                        power_backend=None if a.qemu else HERE / "power.rs")
+                        power_backend=None if a.qemu else HERE / "power.rs",
+                        ufs_probe=None if a.qemu else HERE / "ufs.rs")
     (out / "catalog.S").write_text(
         '.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\nbuiltin_catalog: .incbin "catalog.bin"\n'
         'builtin_catalog_end:\n.balign 4\n.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')

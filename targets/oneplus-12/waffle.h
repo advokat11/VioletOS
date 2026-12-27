@@ -5,13 +5,17 @@
 // there"; they sit before 0x49000000, so device untypeds are still used in ascending order.
 #define WAFFLE_PANEL 0xd5100000u
 #define WAFFLE_PANEL_BYTES 0x1200000u
-// Low-4GiB DMA window reserved for PCIe/WCN7850 SMMU, UFS, and USB (free in /proc/iomem).
+// Low-4GiB DMA window reserved for PCIe/WCN7850 SMMU (0xb0000000..0xb2000000),
+// UFS CB=0 (0xb2000000..0xb2200000), and M4 FW staging (0xb2200000..0xb2a00000).
 #define WAFFLE_DMA_PA 0xb0000000u
-#define WAFFLE_DMA_BYTES 0x02000000u
+#define WAFFLE_DMA_BYTES 0x02a00000u
 // Expanded 2.0 GiB Open Runtime app pool in high RAM (0x8c0000000..0xbfe5befff free).
 #define WAFFLE_POOL_BASE 0x900000000ull
 static inline seL4_Word board_pa(seL4_Word pa) {
     if(pa>=WAFFLE_POOL_BASE) return pa;
+#ifdef WAFFLE_UFS
+    if(pa==0x01d84000 || pa==0x15000000 || pa==0x15001000 || pa==0x15080000) return pa; // UFSHC, apps-smmu GR0/GR1/CB0
+#endif
 #ifdef WAFFLE_TOUCH
     if(pa>=0x0f100000 && pa<0x0f400000) return pa; // the phone's own TLMM
 #endif

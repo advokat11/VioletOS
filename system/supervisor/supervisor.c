@@ -1121,7 +1121,13 @@ static struct device_page devices[] = {
 #if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
     // OnePlus 12, developer builds: USB's clocks and controller (targets/oneplus-12/usb.rs).
     {USB_DIAG, 0x00139000, 0x0a639000, 0},
+#ifdef WAFFLE_UFS
+    // OnePlus 12: UFSHC core regs (strictly between GCC 0x00139000 and USB 0x0a60c000).
+    {STORAGE, 0x01d84000, 0x0c100000, 0},
+#endif
     {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
+#elif defined(WAFFLE_UFS)
+    {STORAGE, 0x01d84000, 0x0c100000, 0},
 #endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: TSENS0..2 TM, SPMI v7 core/cnfg/obsrvr/chnls (targets/oneplus-12/power.rs).
@@ -1143,10 +1149,19 @@ static struct device_page devices[] = {
     {TOUCH, 0x0f132000, 0x09012000, 0},   {TOUCH, 0x0f133000, 0x09013000, 0},
     {TOUCH, 0x0f1a2000, 0x09014000, 0},
 #endif
+#ifdef WAFFLE_UFS
+    // OnePlus 12: apps-smmu GR0/GR1/CB0 for UFS SID 0x60 (between TLMM and EPSS).
+    {STORAGE, 0x15000000, 0x0c101000, 0}, {STORAGE, 0x15001000, 0x0c102000, 0},
+    {STORAGE, 0x15080000, 0x0c103000, 0},
+#endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: EPSS CPUfreq domains 0..3 (strictly above TLMM 0x0f1a2000).
     {POWER, 0x17d91000, 0x09040000, 0}, {POWER, 0x17d92000, 0x09041000, 0},
     {POWER, 0x17d93000, 0x09042000, 0}, {POWER, 0x17d94000, 0x09043000, 0},
+#endif
+#ifdef WAFFLE_UFS
+    // OnePlus 12: 2 MiB DMA block at 0xb2000000 for UFS CB=0 (between EPSS and 0x8c9000000).
+    {STORAGE, 0xb2000000, 0x0c200000, 0, 21},
 #endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
@@ -1182,6 +1197,7 @@ static struct device_page devices[] = {
     {OPEN_RT, 0x49128000, 0x09528000, 0},
     {OPEN_RT, 0x49129000, 0x09529000, 0}, {OPEN_RT, 0x4912a000, 0x0952a000, 0},
     {OPEN_RT, 0x4912b000, 0x0952b000, 0}, {OPEN_RT, 0x4912c000, 0x0952c000, 0},
+    {0, 0x4912f000, 0x4912f000, 0},
     {OPEN_RT, 0x49130000, 0x09530000, 0, 16},
     {OPEN_RT, 0x49140000, 0x09540000, 0, 16},
     {OPEN_RT, 0x49150000, 0x09550000, 0, 16},
@@ -2299,7 +2315,7 @@ static void wire(void) {
 #endif
     // A 64 KiB / 1 MiB frame waits unmapped (made at an aligned spare address here) for its process.
     device(0, devices[i].pa,
-           bits >= 20 ? 0x0d000000 : bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
+           bits >= 21 ? 0x0d200000 : bits == 20 ? 0x0d000000 : bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
 #if VM_AARCH64
     devices[i].frame = WINDOW_FIRST;
     devices[i].pieces = WINDOW_COUNT;
@@ -2599,6 +2615,9 @@ static void wire(void) {
 #endif
 #ifdef WAFFLE_POWER
   waffle_power_diag_init();
+#endif
+#ifdef WAFFLE_UFS
+  waffle_ufs_diag_init();
 #endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page

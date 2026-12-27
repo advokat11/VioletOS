@@ -284,7 +284,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None, ufs_probe=None):
     coherent_shot = os.environ.get("VIOLET_USB_COHERENT_SHOT") == "1"
     if coherent_shot and (os.environ.get("VIOLET_RELEASE") != "0" or target != "fogona"):
         raise SystemExit("Coherent USB screenshots require a private Fogona development image")
@@ -563,6 +563,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 journal=repo / "services/storage/journal.rs",
                 blockdev=repo / "services/storage/blockdev.rs",
             )
+            if ufs_probe is not None:
+                modules["waffle_ufs"] = ufs_probe
             body = "storage::storage_task()"
         crate = dest / (name + ".rs")
         prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
@@ -622,6 +624,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
             *(["--cfg", "fogona_dsp_protect"] if audio_backend and target == "fogona" and name == "audio" else []),
             *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
+            *(["--cfg", "waffle_ufs"] if ufs_probe is not None and name == "storage" else []),
             *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
             *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
             *(["--cfg", "usb_coherent_shot"] if coherent_shot and name == "open" else []),

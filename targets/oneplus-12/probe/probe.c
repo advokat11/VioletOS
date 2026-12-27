@@ -100,6 +100,20 @@ static u64 smc(u64 fn, u64 a, u64 b) {
         "x15", "x16", "x17", "memory");
     return x0;
 }
+#ifdef SEL4_LOADER
+volatile u64 m3_guard, m3_fault;
+u32 m3_safe_rd32(u64 pa);
+static void smc4(u64 fn, u64 a, u64 b, u64 *r0, u64 *r1) {
+    register u64 x0 __asm__("x0") = fn;
+    register u64 x1 __asm__("x1") = a;
+    register u64 x2 __asm__("x2") = b;
+    register u64 x3 __asm__("x3") = 0;
+    __asm__ volatile(SMCCC : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) ::
+        "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+        "x15", "x16", "x17", "memory");
+    *r0 = x0; *r1 = x1;
+}
+#endif
 #if defined(SEL4_LOADER) && (defined(FAST_CORE) || (defined(VIOLET_CORES) && VIOLET_CORES > 1))
 /* seL4 работает на одном ядре (FAST_CORE) или на всех VIOLET_CORES ядрах (SMP).
  * MMU и D-кеш здесь выключены, поэтому аргументы сразу видны другим ядрам в памяти. */
@@ -357,6 +371,63 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
     if (!window_ok) die("the device tree does not offer the window's RAM");
     puts_("loader: filling the VioletOS window\n");
     fill_window();
+#ifndef PROBE_QEMU
+    /* Strictly read-only Milestone 3 Gunyah + UFS + SMMU probe -> WIN(0x4912f000). */
+    {
+        volatile u32 *m3 = (volatile u32 *)WIN(0x4912f000ul);
+        for (u32 i = 0; i < 64; i++) m3[i] = 0;
+        m3[0] = 0x4d335052u; /* "M3PR" */
+        static const u64 addrs[5] = { 0x81d00000ul, 0x00406000ul, 0x0ae00000ul, 0x0ae36000ul, 0x0ae94000ul };
+        for (u32 i = 0; i < 5; i++) {
+            m3[1 + i] = m3_safe_rd32(addrs[i]);
+            m3[6 + i] = (u32)m3_fault;
+        }
+        static const u64 ufs_regs[10] = {
+            0x01d84000ul, 0x01d84008ul, 0x01d84020ul, 0x01d84030ul, 0x01d84034ul,
+            0x01d84050ul, 0x01d84060ul, 0x01d84380ul, 0x01da0000ul, 0x01da4000ul,
+        };
+        for (u32 i = 0; i < 10; i++) {
+            u32 v = m3_safe_rd32(ufs_regs[i]);
+            m3[11 + i] = m3_fault ? (0xe0000000u | (u32)(m3_fault & 0xfffffffu)) : v;
+        }
+        static const u32 pids[4] = { 1, 4, 13, 18 }; /* ADSP, Modem, GPU ZAP, CDSP */
+        for (u32 i = 0; i < 4; i++) {
+            u64 r0 = 0, r1 = 0;
+            smc4(0x42000207ul, 1, pids[i], &r0, &r1);
+            m3[21 + 2 * i] = (u32)r0;
+            m3[22 + 2 * i] = (u32)r1;
+            smc4(0x02000207ul, 1, pids[i], &r0, &r1);
+            m3[29 + 2 * i] = (u32)r0;
+            m3[30 + 2 * i] = (u32)r1;
+        }
+        static const u64 smmu_regs[6] = {
+            0x15000020ul, 0x15000024ul, 0x15000028ul, 0x15000000ul, 0x15000048ul, 0x15000050ul,
+        };
+        for (u32 i = 0; i < 6; i++) {
+            u32 v = m3_safe_rd32(smmu_regs[i]);
+            m3[37 + i] = m3_fault ? (0xe0000000u | (u32)(m3_fault & 0xfffffffu)) : v;
+        }
+        u32 nsmr = m3[37] & 0xffu;
+        u32 ncb = m3[38] & 0xffu;
+        m3[43] = nsmr;
+        m3[44] = ncb;
+        u32 hits = 0;
+        for (u32 i = 0; i < nsmr && i < 128 && hits < 6; i++) {
+            u32 smr = m3_safe_rd32(0x15000800ul + 4 * i);
+            if (m3_fault) break;
+            u32 sid = smr & 0x7fffu;
+            if ((smr & (1u << 31)) && (sid == 0x60u || sid == 0x1c00u || sid == 0x1400u || sid == 0x40u)) {
+                u32 s2cr = m3_safe_rd32(0x15000c00ul + 4 * i);
+                m3[45 + 3 * hits] = i;
+                m3[46 + 3 * hits] = smr;
+                m3[47 + 3 * hits] = s2cr;
+                hits++;
+            }
+        }
+        m3[63] = hits;
+        cache(WIN(0x4912f000ul), WIN(0x49130000ul), 1);
+    }
+#endif
 #endif
 #ifdef TOUCH_SECONDS
 #ifdef USB_TRY

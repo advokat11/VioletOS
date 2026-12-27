@@ -463,6 +463,8 @@ fn root() -> mount::Root {
 #[no_mangle]
 pub extern "C" fn storage_task() {
     unsafe { clock_init() };
+    #[cfg(waffle_ufs)]
+    crate::waffle_ufs::probe_to_diag();
     let opened = Disk::open_checked();
     let mut diagnostic = opened.as_ref().err().copied().unwrap_or(b"");
     let mut disk = opened.ok();

@@ -15,6 +15,8 @@ enum {
   WAFFLE_DIAG_MAGIC = 0x57414644u, /* "WAFD" */
   WAFFLE_POWER_DIAG_VA = 0x09050000u,
   WAFFLE_POWER_DIAG_USB_VA = 0x4912e000u,
+  WAFFLE_UFS_DIAG_VA = 0x0c104000u,
+  WAFFLE_UFS_DIAG_USB_VA = 0x49126000u,
 };
 
 #ifdef WAFFLE_USB
@@ -95,6 +97,17 @@ static inline void waffle_power_diag_init(void) {
 #ifdef WAFFLE_USB
   if (procs[USB_DIAG].task.pd)
     map_shared(pframe, &procs[USB_DIAG].task, WAFFLE_POWER_DIAG_USB_VA, seL4_CanRead);
+#endif
+}
+#endif
+#ifdef WAFFLE_UFS
+static inline void waffle_ufs_diag_init(void) {
+  if (!procs[STORAGE].task.pd) return;
+  seL4_CPtr uframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(uframe, &procs[STORAGE].task, WAFFLE_UFS_DIAG_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(uframe, &procs[USB_DIAG].task, WAFFLE_UFS_DIAG_USB_VA, seL4_CanRead);
 #endif
 }
 #endif

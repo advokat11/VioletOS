@@ -1,0 +1,1286 @@
+//! OnePlus 12 (SM8650 / "waffle") strictly READ-ONLY UFSHCI 4.0 + apps-smmu CB=0
+//! probe driver (Milestone 3).
+//!
+//! Safety invariants:
+//! - Uses ONLY legacy single-doorbell READ commands (`INQUIRY` 0x12,
+//!   `TEST UNIT READY` 0x00, `READ CAPACITY(10)` 0x25, `READ(10)` 0x28,
+//!   and `REQUEST SENSE` 0x03 to clear power-on UNIT ATTENTION).
+//! - Contains ZERO `WRITE(10)` (0x2a), ZERO `SYNCHRONIZE CACHE` (0x35),
+//!   ZERO Query Attribute writes, and ZERO `set_boot_lun_en`.
+//! - Restricts `apps-smmu@15000000` `CB=0` (`sid=0x60`) to the single 2 MiB DMA
+//!   block `0xb200_0000..0xb220_0000` inside `WAFFLE_DMA_PA`, preserving
+//!   `0xb000_0000..0xb200_0000` exclusively for PCIe0/WCN7850 (`CB=40`).
+#![allow(dead_code)]
+
+#[path = "../../services/storage/sha256.rs"]
+pub mod sha256;
+
+#[cfg(target_os = "none")]
+use core::ptr::{read_volatile, write_volatile};
+
+pub const DIAG_MAGIC: u32 = 0x5546_5333; // "UFS3"
+
+// Virtual addresses mapped by system/supervisor/supervisor.c under WAFFLE_UFS.
+const UFSHC_VA: usize = 0x0c10_0000; // PA 0x01d8_4000 (4 KiB RW)
+const SMMU_GR0_VA: usize = 0x0c10_1000; // PA 0x1500_0000 (4 KiB RW: IDR, CR, SMR, S2CR)
+const SMMU_GR1_VA: usize = 0x0c10_2000; // PA 0x1500_1000 (4 KiB RW: CBAR, CBA2R)
+const SMMU_CB0_VA: usize = 0x0c10_3000; // PA 0x1508_0000 (4 KiB RW: CB=0)
+const DIAG_VA: usize = 0x0c10_4000; // shared RW to STORAGE, RO to USB_DIAG @ 0x4912_6000
+const DMA_VA: usize = 0x0c20_0000; // PA 0xb200_0000 (2 MiB RW, cacheable + dc civac)
+const DMA_PA: u32 = 0xb200_0000;
+
+// Layout inside DMA_VA / DMA_PA (2 MiB = 0x20_0000 bytes).
+const UTRL_OFF: usize = 0x0000;
+const UCD_OFF: usize = 0x0400;
+const RSP_OFF: usize = 0x0600;
+const PRDT_OFF: usize = 0x0800;
+const BUF_OFF: usize = 0x1000; // 4 KiB single-block buffer
+const L1_OFF: usize = 0x2000; // 4 KiB SMMU stage-1 L1 table
+const L2_OFF: usize = 0x3000; // 4 KiB SMMU stage-1 L2 table
+const RUN_OFF: usize = 0x1_0000; // 64 KiB streaming read buffer
+const RUN_BLOCKS: usize = 16;
+const BLOCK: usize = 4096;
+
+// SHA-256 of build/oneplus-12/wlan/amss20.bin extracted via extract_fw.py.
+pub const EXPECTED_AMSS20_SHA256: [u8; 32] = [
+    0x4d, 0x8b, 0x34, 0xc2, 0x1c, 0xee, 0xf0, 0x89,
+    0x24, 0x98, 0x9b, 0x07, 0x22, 0x7a, 0x73, 0xe3,
+    0x45, 0xbe, 0xfc, 0xae, 0x87, 0x1f, 0x87, 0x6e,
+    0x49, 0x2a, 0x56, 0x76, 0x48, 0x1e, 0xcd, 0xbf,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartEntry {
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptInfo {
+    pub num_entries: u32,
+    pub entry_size: u32,
+    pub entry_lba: u64,
+    pub last_usable_lba: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpInfo {
+    pub geom_magic: u32,
+    pub hdr_magic: u32,
+    pub hdr_ver: u32,
+    pub num_parts: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatBpb {
+    pub fat_type: u8, // 16 or 32
+    pub bytes_per_sector: u32,
+    pub sec_per_clus: u32,
+    pub reserved_sectors: u32,
+    pub num_fats: u32,
+    pub root_entry_count: u32,
+    pub fat_size_sectors: u32,
+    pub total_sectors: u32,
+    pub root_cluster: u32,
+    pub first_data_sector: u32,
+    pub data_clusters: u32,
+}
+
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+fn le64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3],
+        b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+pub fn parse_gpt_header(lba1: &[u8]) -> Option<GptInfo> {
+    if lba1.len() < 92 || &lba1[0..8] != b"EFI PART" {
+        return None;
+    }
+    let entry_lba = le64(lba1, 72);
+    let num_entries = le32(lba1, 80);
+    let entry_size = le32(lba1, 84);
+    let last_usable_lba = le64(lba1, 48);
+    if entry_size < 128 || entry_size > 1024 || num_entries == 0 || num_entries > 256 {
+        return None;
+    }
+    Some(GptInfo { num_entries, entry_size, entry_lba, last_usable_lba })
+}
+
+pub fn gpt_entry_name_eq(entry: &[u8], name: &[u8]) -> bool {
+    if entry.len() < 128 || name.len() > 36 {
+        return false;
+    }
+    for i in 0..36 {
+        let ch = le16(entry, 56 + 2 * i);
+        if i < name.len() {
+            if ch != name[i] as u16 {
+                return false;
+            }
+        } else {
+            return ch == 0;
+        }
+    }
+    true
+}
+
+pub fn parse_gpt_entry(entry: &[u8]) -> Option<PartEntry> {
+    if entry.len() < 128 {
+        return None;
+    }
+    // Empty entry if type GUID is all zeroes.
+    if entry[0..16].iter().all(|&x| x == 0) {
+        return None;
+    }
+    let first_lba = le64(entry, 32);
+    let last_lba = le64(entry, 40);
+    if last_lba < first_lba {
+        return None;
+    }
+    Some(PartEntry { first_lba, last_lba })
+}
+
+pub fn parse_lp_info(geom_block: &[u8], hdr_block: &[u8]) -> LpInfo {
+    let geom_magic = if geom_block.len() >= 4 { le32(geom_block, 0) } else { 0 };
+    let hdr_magic = if hdr_block.len() >= 4 { le32(hdr_block, 0) } else { 0 };
+    let mut hdr_ver = 0u32;
+    let mut num_parts = 0u32;
+    // Android LpMetadataHeader: magic(0), major(4), minor(6), header_size(8),
+    // header_checksum(12..44), tables_size(44), tables_checksum(48..80),
+    // partitions: offset(80), num_entries(84), entry_size(88)
+    if hdr_magic == 0x414c_5030 && hdr_block.len() >= 92 {
+        hdr_ver = (u32::from(le16(hdr_block, 4)) << 16) | u32::from(le16(hdr_block, 6));
+        num_parts = le32(hdr_block, 84);
+    }
+    LpInfo { geom_magic, hdr_magic, hdr_ver, num_parts }
+}
+
+pub fn parse_fat_bpb(boot: &[u8]) -> Option<FatBpb> {
+    if boot.len() < 512 || boot[510] != 0x55 || boot[511] != 0xaa {
+        return None;
+    }
+    let bytes_per_sector = u32::from(le16(boot, 11));
+    let sec_per_clus = u32::from(boot[13]);
+    let reserved_sectors = u32::from(le16(boot, 14));
+    let num_fats = u32::from(boot[16]);
+    let root_entry_count = u32::from(le16(boot, 17));
+    let tot16 = u32::from(le16(boot, 19));
+    let fat16_sz = u32::from(le16(boot, 22));
+    let tot32 = le32(boot, 32);
+    if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096)
+        || sec_per_clus == 0
+        || !sec_per_clus.is_power_of_two()
+        || reserved_sectors == 0
+        || num_fats == 0
+    {
+        return None;
+    }
+    let fat_size_sectors = if fat16_sz != 0 { fat16_sz } else { le32(boot, 36) };
+    let total_sectors = if tot16 != 0 { tot16 } else { tot32 };
+    if fat_size_sectors == 0 || total_sectors == 0 {
+        return None;
+    }
+    let root_dir_sectors = (root_entry_count * 32 + (bytes_per_sector - 1)) / bytes_per_sector;
+    let first_data_sector = reserved_sectors
+        .checked_add(num_fats.checked_mul(fat_size_sectors)?)?
+        .checked_add(root_dir_sectors)?;
+    if total_sectors <= first_data_sector {
+        return None;
+    }
+    let data_clusters = (total_sectors - first_data_sector) / sec_per_clus;
+    let fat_type = if data_clusters < 4085 {
+        return None; // FAT12 not expected on modem_b
+    } else if data_clusters < 65525 {
+        16
+    } else {
+        32
+    };
+    let root_cluster = if fat_type == 32 { le32(boot, 44) } else { 0 };
+    Some(FatBpb {
+        fat_type,
+        bytes_per_sector,
+        sec_per_clus,
+        reserved_sectors,
+        num_fats,
+        root_entry_count,
+        fat_size_sectors,
+        total_sectors,
+        root_cluster,
+        first_data_sector,
+        data_clusters,
+    })
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if (b'A'..=b'Z').contains(&b) { b + 32 } else { b }
+}
+
+fn short_name_eq(entry: &[u8], target: &[u8]) -> bool {
+    let mut name = [0u8; 13];
+    let mut n = 0usize;
+    let mut base_end = 8usize;
+    while base_end > 0 && entry[base_end - 1] == b' ' {
+        base_end -= 1;
+    }
+    for i in 0..base_end {
+        name[n] = ascii_lower(entry[i]);
+        n += 1;
+    }
+    let mut ext_end = 3usize;
+    while ext_end > 0 && entry[8 + ext_end - 1] == b' ' {
+        ext_end -= 1;
+    }
+    if ext_end > 0 {
+        name[n] = b'.';
+        n += 1;
+        for i in 0..ext_end {
+            name[n] = ascii_lower(entry[8 + i]);
+            n += 1;
+        }
+    }
+    if n != target.len() {
+        return false;
+    }
+    for i in 0..n {
+        if name[i] != ascii_lower(target[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lfn_eq(lfn_buf: &[u8; 256], lfn_len: usize, target: &[u8]) -> bool {
+    if lfn_len != target.len() {
+        return false;
+    }
+    for i in 0..lfn_len {
+        if ascii_lower(lfn_buf[i]) != ascii_lower(target[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn lfn_append(ent: &[u8], buf: &mut [u8; 256]) -> usize {
+    let seq = (ent[0] & 0x1f) as usize;
+    if seq == 0 || seq > 20 {
+        return 0;
+    }
+    let base = (seq - 1) * 13;
+    const OFFSETS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    let mut len = 0usize;
+    for (k, &off) in OFFSETS.iter().enumerate() {
+        let ch = le16(ent, off);
+        if base + k >= 256 {
+            break;
+        }
+        if ch == 0 || ch == 0xffff {
+            return base + k;
+        }
+        buf[base + k] = if ch < 128 { ch as u8 } else { b'?' };
+        len = base + k + 1;
+    }
+    len
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FatEntry {
+    pub first_cluster: u32,
+    pub size: u32,
+    pub is_dir: bool,
+}
+
+/// Abstract read-only byte reader over a partition (512-byte or 4096-byte backed).
+pub trait PartReader {
+    fn read_bytes(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ()>;
+}
+
+fn fat_next_cluster<R: PartReader>(r: &mut R, bpb: &FatBpb, clus: u32) -> Result<Option<u32>, ()> {
+    if clus < 2 || clus >= bpb.data_clusters + 2 {
+        return Ok(None);
+    }
+    let fat_base = u64::from(bpb.reserved_sectors) * u64::from(bpb.bytes_per_sector);
+    if bpb.fat_type == 16 {
+        let mut buf = [0u8; 2];
+        r.read_bytes(fat_base + u64::from(clus) * 2, &mut buf)?;
+        let v = u32::from(u16::from_le_bytes(buf));
+        if v >= 0xfff8 || v < 2 { Ok(None) } else { Ok(Some(v)) }
+    } else {
+        let mut buf = [0u8; 4];
+        r.read_bytes(fat_base + u64::from(clus) * 4, &mut buf)?;
+        let v = u32::from_le_bytes(buf) & 0x0fff_ffff;
+        if v >= 0x0fff_fff8 || v < 2 { Ok(None) } else { Ok(Some(v)) }
+    }
+}
+
+fn cluster_offset(bpb: &FatBpb, clus: u32) -> u64 {
+    let sec = u64::from(bpb.first_data_sector)
+        + u64::from(clus - 2) * u64::from(bpb.sec_per_clus);
+    sec * u64::from(bpb.bytes_per_sector)
+}
+
+fn fat_find_in_dir<R: PartReader>(
+    r: &mut R,
+    bpb: &FatBpb,
+    dir_cluster: u32,
+    target: &[u8],
+) -> Result<Option<FatEntry>, ()> {
+    let mut sector = [0u8; 512];
+    let mut lfn_buf = [0u8; 256];
+    let mut lfn_len = 0usize;
+    let mut lfn_valid = false;
+    let mut lfn_max = 0usize;
+
+    let mut scan_offset = |r: &mut R, off: u64, len: u64| -> Result<Option<FatEntry>, ()> {
+        let mut pos = 0u64;
+        while pos < len {
+            let chunk = (len - pos).min(512) as usize;
+            r.read_bytes(off + pos, &mut sector[..chunk])?;
+            for ent in sector[..chunk].chunks_exact(32) {
+                if ent[0] == 0x00 {
+                    return Ok(None); // End of directory marker
+                }
+                if ent[0] == 0xe5 {
+                    lfn_valid = false;
+                    lfn_len = 0;
+                    lfn_max = 0;
+                    continue;
+                }
+                let attr = ent[11];
+                if attr == 0x0f {
+                    if ent[0] & 0x40 != 0 {
+                        lfn_buf = [0u8; 256];
+                        lfn_valid = true;
+                        lfn_max = 0;
+                    }
+                    if lfn_valid {
+                        let end = lfn_append(ent, &mut lfn_buf);
+                        if end > lfn_max {
+                            lfn_max = end;
+                        }
+                        lfn_len = lfn_max;
+                    }
+                    continue;
+                }
+                if attr & 0x08 != 0 {
+                    // Volume label
+                    lfn_valid = false;
+                    lfn_len = 0;
+                    lfn_max = 0;
+                    continue;
+                }
+                let matched = short_name_eq(ent, target)
+                    || (lfn_valid && lfn_eq(&lfn_buf, lfn_len, target));
+                lfn_valid = false;
+                lfn_len = 0;
+                lfn_max = 0;
+                if matched {
+                    let hi = if bpb.fat_type == 32 { u32::from(le16(ent, 20)) } else { 0 };
+                    let lo = u32::from(le16(ent, 26));
+                    let size = le32(ent, 28);
+                    return Ok(Some(FatEntry {
+                        first_cluster: (hi << 16) | lo,
+                        size,
+                        is_dir: (attr & 0x10) != 0,
+                    }));
+                }
+            }
+            pos += chunk as u64;
+        }
+        Ok(None)
+    };
+
+    if dir_cluster == 0 && bpb.fat_type == 16 {
+        let root_off = u64::from(bpb.reserved_sectors + bpb.num_fats * bpb.fat_size_sectors)
+            * u64::from(bpb.bytes_per_sector);
+        let root_bytes = u64::from(bpb.root_entry_count) * 32;
+        return scan_offset(r, root_off, root_bytes);
+    }
+
+    let clus_bytes = u64::from(bpb.sec_per_clus) * u64::from(bpb.bytes_per_sector);
+    let mut clus = dir_cluster;
+    for _ in 0..4096 {
+        let off = cluster_offset(bpb, clus);
+        if let Some(found) = scan_offset(r, off, clus_bytes)? {
+            return Ok(Some(found));
+        }
+        match fat_next_cluster(r, bpb, clus)? {
+            Some(next) => clus = next,
+            None => return Ok(None),
+        }
+    }
+    Err(())
+}
+
+pub fn fat_lookup_path<R: PartReader>(
+    r: &mut R,
+    bpb: &FatBpb,
+    path: &[&[u8]],
+) -> Result<FatEntry, ()> {
+    let mut cur = if bpb.fat_type == 32 { bpb.root_cluster } else { 0 };
+    let mut last = FatEntry { first_cluster: cur, size: 0, is_dir: true };
+    for (i, comp) in path.iter().enumerate() {
+        let ent = fat_find_in_dir(r, bpb, cur, comp)?.ok_or(())?;
+        let is_last = i + 1 == path.len();
+        if !is_last && !ent.is_dir {
+            return Err(());
+        }
+        last = ent;
+        cur = ent.first_cluster;
+    }
+    Ok(last)
+}
+
+pub fn fat_hash_file<R: PartReader>(
+    r: &mut R,
+    bpb: &FatBpb,
+    entry: &FatEntry,
+    scratch: &mut [u8],
+) -> Result<([u8; 32], u32), ()> {
+    let mut hasher = sha256::Sha256::new();
+    let clus_bytes = u64::from(bpb.sec_per_clus) * u64::from(bpb.bytes_per_sector);
+    let mut rem = u64::from(entry.size);
+    let mut clus = entry.first_cluster;
+    let mut clusters_read = 0u32;
+    let max_clusters = (rem + clus_bytes - 1) / clus_bytes + 4;
+    while rem > 0 {
+        if u64::from(clusters_read) >= max_clusters {
+            return Err(());
+        }
+        let base = cluster_offset(bpb, clus);
+        let mut pos = 0u64;
+        while pos < clus_bytes && rem > 0 {
+            let want = (clus_bytes - pos).min(rem).min(scratch.len() as u64) as usize;
+            r.read_bytes(base + pos, &mut scratch[..want])?;
+            hasher.update(&scratch[..want]);
+            pos += want as u64;
+            rem -= want as u64;
+        }
+        clusters_read += 1;
+        if rem > 0 {
+            clus = fat_next_cluster(r, bpb, clus)?.ok_or(())?;
+        }
+    }
+    Ok((hasher.finish(), clusters_read))
+}
+
+#[cfg(target_os = "none")]
+mod hw {
+    use super::*;
+
+    fn rd(a: usize) -> u32 {
+        unsafe { read_volatile(a as *const u32) }
+    }
+    fn wr(a: usize, v: u32) {
+        unsafe { write_volatile(a as *mut u32, v) }
+    }
+    fn dsb() {
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) }
+    }
+    fn counter() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("isb; mrs {}, cntvct_el0", out(reg) v, options(nostack, preserves_flags)) }
+        v
+    }
+    fn freq() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nostack, preserves_flags)) }
+        v
+    }
+    fn civac(va: usize, len: usize) {
+        let mut a = va & !63;
+        let end = va + len;
+        while a < end {
+            unsafe { core::arch::asm!("dc civac, {}", in(reg) a, options(nostack, preserves_flags)) }
+            a += 64;
+        }
+        dsb();
+    }
+    fn diag(idx: usize, val: u32) {
+        unsafe { write_volatile((DIAG_VA + idx * 4) as *mut u32, val) }
+    }
+
+    struct UfsHost {
+        lun: u8,
+        capacity: u32,
+        scsi_reads: u32,
+        bytes_read: u64,
+        last_ocs_resp: u32,
+        last_sense: u32,
+        usable: bool,
+    }
+
+    impl UfsHost {
+        fn command_at(&mut self, cdb: &[u8; 16], bytes: usize, buf_off: usize, allow_residual: bool) -> Result<u8, ()> {
+            if !self.usable || rd(UFSHC_VA + 0x58) != 0 {
+                return Err(());
+            }
+            let dir: u32 = if bytes == 0 { 0 } else { 2 }; // STRICTLY 0 (none) or 2 (device->host)!
+            let flags: u8 = if bytes == 0 { 0 } else { 0x40 };
+            for off in (0..32).step_by(4) {
+                wr(DMA_VA + UTRL_OFF + off, 0);
+                wr(DMA_VA + UCD_OFF + off, 0);
+            }
+            wr(DMA_VA + RSP_OFF, 0);
+            wr(DMA_VA + RSP_OFF + 4, 0);
+            wr(DMA_VA + RSP_OFF + 12, 0);
+            wr(DMA_VA + UTRL_OFF, (1 << 28) | (dir << 25) | (1 << 24));
+            wr(DMA_VA + UTRL_OFF + 8, 15);
+            wr(DMA_VA + UTRL_OFF + 16, DMA_PA + UCD_OFF as u32);
+            wr(DMA_VA + UTRL_OFF + 24, (128 << 16) | 128);
+            wr(DMA_VA + UTRL_OFF + 28, (256 << 16) | u32::from(bytes != 0));
+            let req = (DMA_VA + UCD_OFF) as *mut u8;
+            unsafe {
+                req.write_volatile(1); // COMMAND UPIU
+                req.add(1).write_volatile(flags);
+                req.add(2).write_volatile(self.lun);
+                for (i, &b) in cdb.iter().enumerate() {
+                    req.add(16 + i).write_volatile(b);
+                }
+            }
+            wr(DMA_VA + UCD_OFF + 12, (bytes as u32).to_be());
+            if bytes != 0 {
+                wr(DMA_VA + PRDT_OFF, DMA_PA + buf_off as u32);
+                wr(DMA_VA + PRDT_OFF + 4, 0);
+                wr(DMA_VA + PRDT_OFF + 8, 0);
+                wr(DMA_VA + PRDT_OFF + 12, bytes as u32 - 1);
+                civac(DMA_VA + buf_off, bytes);
+            }
+            civac(DMA_VA + UTRL_OFF, 0x1000);
+            dsb();
+            wr(UFSHC_VA + 0x58, 1);
+            let t0 = counter();
+            let timeout = freq() * 2;
+            while rd(UFSHC_VA + 0x58) & 1 != 0 {
+                if counter().wrapping_sub(t0) > timeout {
+                    self.usable = false;
+                    self.last_ocs_resp = 0xdead_0001;
+                    return Err(());
+                }
+            }
+            civac(DMA_VA + UTRL_OFF, 0x1000);
+            if bytes != 0 {
+                civac(DMA_VA + buf_off, bytes);
+            }
+            let ocs = rd(DMA_VA + UTRL_OFF + 8) & 15;
+            let rsp0 = rd(DMA_VA + RSP_OFF);
+            let rsp4 = rd(DMA_VA + RSP_OFF + 4);
+            let resid = rd(DMA_VA + RSP_OFF + 12);
+            self.last_ocs_resp = (ocs << 24) | ((rsp0 & 0xff) << 16) | ((rsp4 >> 16) & 0xffff);
+            if self.lun == 0 && cdb[0] == 0x12 {
+                // Save first LUN 0 INQUIRY RESPONSE UPIU (64 bytes, incl. autosense) & UTRL (32 bytes).
+                for w in 0..16 {
+                    diag(92 + w, rd(DMA_VA + RSP_OFF + 4 * w));
+                }
+                for w in 0..8 {
+                    diag(108 + w, rd(DMA_VA + UTRL_OFF + 4 * w));
+                }
+            }
+            if ocs != 0 || (rsp0 & 0xff) != 0x21 {
+                return Err(());
+            }
+            let rsp_code = ((rsp4 >> 16) & 0xff) as u8;
+            let scsi_st = ((rsp4 >> 24) & 0xff) as u8;
+            if rsp_code != 0 {
+                if scsi_st == 0x02 {
+                    return Ok(0x02);
+                }
+                return Err(());
+            }
+            if scsi_st == 0 && !allow_residual && resid != 0 {
+                return Err(());
+            }
+            self.scsi_reads += 1;
+            self.bytes_read += bytes as u64;
+            Ok(scsi_st)
+        }
+
+        fn request_sense(&mut self) {
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x03;
+            cdb[4] = 18;
+            if self.command_at(&cdb, 18, BUF_OFF + 2048, true).is_ok() {
+                let p = (DMA_VA + BUF_OFF + 2048) as *const u8;
+                unsafe {
+                    let sk = p.add(2).read_volatile() as u32 & 0xf;
+                    let asc = p.add(12).read_volatile() as u32;
+                    let ascq = p.add(13).read_volatile() as u32;
+                    self.last_sense = (sk << 16) | (asc << 8) | ascq;
+                }
+            }
+        }
+
+        fn cmd_retry(&mut self, cdb: &[u8; 16], bytes: usize, buf_off: usize, allow_res: bool) -> Result<(), ()> {
+            match self.command_at(cdb, bytes, buf_off, allow_res)? {
+                0x00 => Ok(()),
+                0x02 => {
+                    self.request_sense();
+                    match self.command_at(cdb, bytes, buf_off, allow_res)? {
+                        0x00 => Ok(()),
+                        _ => Err(()),
+                    }
+                }
+                _ => Err(()),
+            }
+        }
+
+        fn inquiry(&mut self) -> Result<[u8; 36], ()> {
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x12;
+            cdb[4] = 36;
+            self.cmd_retry(&cdb, 36, BUF_OFF, true)?;
+            let mut out = [0u8; 36];
+            let p = (DMA_VA + BUF_OFF) as *const u8;
+            for i in 0..36 {
+                out[i] = unsafe { p.add(i).read_volatile() };
+            }
+            Ok(out)
+        }
+
+        fn read_capacity(&mut self) -> Result<(u32, u32), ()> {
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x25;
+            self.cmd_retry(&cdb, 8, BUF_OFF, false)?;
+            let last_lba = rd(DMA_VA + BUF_OFF).swap_bytes();
+            let blk_sz = rd(DMA_VA + BUF_OFF + 4).swap_bytes();
+            Ok((blk_sz, last_lba.saturating_add(1)))
+        }
+
+        fn test_unit_ready(&mut self) -> Result<(), ()> {
+            let cdb = [0u8; 16]; // TEST UNIT READY (0x00)
+            self.cmd_retry(&cdb, 0, BUF_OFF, true)
+        }
+
+        /// Transition the UFS device back to ACTIVE power mode (UFS_ACTIVE_PWR_MODE = 1)
+        /// via SCSI START STOP UNIT (0x1B) on W-LUN 0xD0 (no flash writes).
+        fn start_active_power_mode(&mut self) -> Result<(), ()> {
+            let saved = self.lun;
+            self.lun = 0xd0; // UFS_UPIU_UFS_DEVICE_WLUN
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x1b; // START STOP UNIT
+            cdb[4] = 0x10; // power condition = ACTIVE (1 << 4)
+            let r = self.cmd_retry(&cdb, 0, BUF_OFF, true);
+            diag(116, self.last_ocs_resp);
+            diag(117, self.last_sense);
+            self.lun = saved;
+            r
+        }
+
+        /// Strictly READ-ONLY JEDEC UFS Query Flag read (`OP_READ_FLAG = 0x05`).
+        fn query_read_flag(&mut self, idn: u8) -> Result<u32, ()> {
+            if !self.usable || rd(UFSHC_VA + 0x58) != 0 {
+                return Err(());
+            }
+            for off in (0..32).step_by(4) {
+                wr(DMA_VA + UTRL_OFF + off, 0);
+                wr(DMA_VA + UCD_OFF + off, 0);
+                wr(DMA_VA + RSP_OFF + off, 0);
+            }
+            wr(DMA_VA + UTRL_OFF, (1 << 28) | (1 << 24)); // CT=1 (UFS), DD=0, INT=1
+            wr(DMA_VA + UTRL_OFF + 8, 15);
+            wr(DMA_VA + UTRL_OFF + 16, DMA_PA + UCD_OFF as u32);
+            wr(DMA_VA + UTRL_OFF + 24, (128 << 16) | 128);
+            wr(DMA_VA + UTRL_OFF + 28, 256 << 16);
+            let req = (DMA_VA + UCD_OFF) as *mut u8;
+            unsafe {
+                req.write_volatile(0x16); // QUERY REQ
+                req.add(5).write_volatile(0x01); // STD_READ
+                req.add(12).write_volatile(0x05); // OP_READ_FLAG
+                req.add(13).write_volatile(idn);
+            }
+            civac(DMA_VA + UTRL_OFF, 0x1000);
+            dsb();
+            wr(UFSHC_VA + 0x58, 1);
+            let t0 = counter();
+            while rd(UFSHC_VA + 0x58) & 1 != 0 {
+                if counter().wrapping_sub(t0) > freq() * 2 {
+                    self.usable = false;
+                    return Err(());
+                }
+            }
+            civac(DMA_VA + UTRL_OFF, 0x1000);
+            if (rd(DMA_VA + UTRL_OFF + 8) & 15) != 0
+                || (rd(DMA_VA + RSP_OFF) & 0xff) != 0x36
+                || ((rd(DMA_VA + RSP_OFF + 4) >> 16) & 0xff) != 0
+            {
+                return Err(());
+            }
+            Ok(rd(DMA_VA + RSP_OFF + 20).swap_bytes())
+        }
+
+        fn read_blocks(&mut self, lba: u32, count: u16, out: &mut [u8]) -> Result<(), ()> {
+            let n = usize::from(count);
+            if n == 0 || n > RUN_BLOCKS || out.len() < n * BLOCK {
+                return Err(());
+            }
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x28; // READ(10) — strictly read-only
+            cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+            cdb[7..9].copy_from_slice(&count.to_be_bytes());
+            self.cmd_retry(&cdb, n * BLOCK, RUN_OFF, false)?;
+            let src = unsafe { core::slice::from_raw_parts((DMA_VA + RUN_OFF) as *const u8, n * BLOCK) };
+            out[..n * BLOCK].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn read_block(&mut self, lba: u32, out: &mut [u8; BLOCK]) -> Result<(), ()> {
+            let mut cdb = [0u8; 16];
+            cdb[0] = 0x28;
+            cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+            cdb[8] = 1;
+            self.cmd_retry(&cdb, BLOCK, BUF_OFF, false)?;
+            let src = unsafe { core::slice::from_raw_parts((DMA_VA + BUF_OFF) as *const u8, BLOCK) };
+            out.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    struct UfsPartReader<'a> {
+        host: &'a mut UfsHost,
+        part_base_bytes: u64,
+        cached_lba: u32,
+        cache_valid: bool,
+        cache: [u8; BLOCK],
+    }
+
+    impl<'a> PartReader for UfsPartReader<'a> {
+        fn read_bytes(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ()> {
+            let mut done = 0usize;
+            while done < out.len() {
+                let abs = self.part_base_bytes + offset + done as u64;
+                let lba = u32::try_from(abs / BLOCK as u64).map_err(|_| ())?;
+                let in_blk = (abs % BLOCK as u64) as usize;
+                // Fast path: aligned multi-block reads straight into out!
+                if in_blk == 0 && (out.len() - done) >= BLOCK {
+                    let blocks = ((out.len() - done) / BLOCK).min(RUN_BLOCKS);
+                    self.host.read_blocks(lba, blocks as u16, &mut out[done..done + blocks * BLOCK])?;
+                    done += blocks * BLOCK;
+                    continue;
+                }
+                if !self.cache_valid || self.cached_lba != lba {
+                    self.host.read_block(lba, &mut self.cache)?;
+                    self.cached_lba = lba;
+                    self.cache_valid = true;
+                }
+                let take = (BLOCK - in_blk).min(out.len() - done);
+                out[done..done + take].copy_from_slice(&self.cache[in_blk..in_blk + take]);
+                done += take;
+            }
+            Ok(())
+        }
+    }
+
+    fn setup_smmu_cb0() -> Result<(), u32> {
+        let smr0 = rd(SMMU_GR0_VA + 0x800);
+        let s2cr0 = rd(SMMU_GR0_VA + 0xc00);
+        let cbar0 = rd(SMMU_GR1_VA + 0x000);
+        let cba2r0 = rd(SMMU_GR1_VA + 0x800);
+        let sctlr0 = rd(SMMU_CB0_VA + 0x000);
+        let tcr0 = rd(SMMU_CB0_VA + 0x030);
+        let ttbr0_lo = rd(SMMU_CB0_VA + 0x020);
+        let ttbr0_hi = rd(SMMU_CB0_VA + 0x024);
+        diag(9, smr0);
+        diag(10, s2cr0);
+        diag(11, cbar0);
+        diag(12, cba2r0);
+        diag(13, sctlr0);
+        diag(14, tcr0);
+        diag(15, ttbr0_lo);
+        diag(16, ttbr0_hi);
+
+        // Verify SMR[0] is UFS SID 0x60 -> CB=0, and NO other valid SMR shares CB=0.
+        if smr0 != 0x8000_0060 || (s2cr0 & 0x3_00ff) != 0 {
+            return Err(0x101);
+        }
+        let nsmr = (rd(SMMU_GR0_VA + 0x020) & 0xff).min(128);
+        for i in 1..nsmr {
+            let smr = rd(SMMU_GR0_VA + 0x800 + (i as usize) * 4);
+            if smr & (1 << 31) != 0 {
+                let s2cr = rd(SMMU_GR0_VA + 0xc00 + (i as usize) * 4);
+                if (s2cr >> 16) & 3 == 0 && (s2cr & 0xff) == 0 {
+                    diag(20, i);
+                    return Err(0x102);
+                }
+            }
+        }
+        diag(20, 0xffff_ffff);
+
+        // Build stage-1 2 MiB identity page table mapping ONLY DMA_PA (0xb200_0000..0xb220_0000).
+        unsafe {
+            core::ptr::write_bytes((DMA_VA + L1_OFF) as *mut u8, 0, 8192);
+            let l1 = (DMA_VA + L1_OFF) as *mut u64;
+            let l2 = (DMA_VA + L2_OFF) as *mut u64;
+            let l2_pa = u64::from(DMA_PA) + L2_OFF as u64;
+            let l1_idx = (DMA_PA as usize) >> 30;
+            let l2_idx = ((DMA_PA as usize) >> 21) & 511;
+            write_volatile(l1.add(l1_idx), l2_pa | 3);
+            // Block descriptor: AF(10), SH=IS(9:8=3), AP=RW(7:6=1), AttrIdx=0(4:2=0), ValidBlock(1:0=1)
+            write_volatile(l2.add(l2_idx), u64::from(DMA_PA) | (1 << 10) | (3 << 8) | (1 << 6) | 1);
+        }
+        civac(DMA_VA + L1_OFF, 8192);
+
+        // Configure CB=0 identically to proven SM8650 apps-smmu setup in violet_pcie.py.
+        wr(SMMU_CB0_VA + 0x000, 0); // SCTLR off
+        dsb();
+        wr(SMMU_GR1_VA + 0x800, 1); // CBA2R[0]: VA64
+        wr(SMMU_GR1_VA + 0x000, 0x1f000); // CBAR[0]: S1 with S2 bypass
+        wr(SMMU_CB0_VA + 0x010, (7 << 15) | 2); // TCR2
+        wr(SMMU_CB0_VA + 0x030, (1 << 23) | (3 << 12) | 32); // TCR: 32-bit VA, SH=IS, EPD1=1
+        wr(SMMU_CB0_VA + 0x020, DMA_PA + L1_OFF as u32); // TTBR0_LO
+        wr(SMMU_CB0_VA + 0x024, 0); // TTBR0_HI
+        wr(SMMU_CB0_VA + 0x028, 0);
+        wr(SMMU_CB0_VA + 0x02c, 0);
+        wr(SMMU_CB0_VA + 0x038, 0x44); // MAIR0: AttrIdx 0 = Normal Non-Cacheable
+        wr(SMMU_CB0_VA + 0x03c, 0);
+        wr(SMMU_CB0_VA + 0x058, 0xffff_ffff); // Clear FSR
+        wr(SMMU_CB0_VA + 0x618, 0); // TLBIALL
+        wr(SMMU_CB0_VA + 0x7f0, 0); // TLBSYNC
+        let t0 = counter();
+        let timeout = freq() / 10;
+        while rd(SMMU_CB0_VA + 0x7f4) & 1 != 0 {
+            if counter().wrapping_sub(t0) > timeout {
+                break;
+            }
+        }
+        dsb();
+        wr(SMMU_CB0_VA + 0x000, (1 << 12) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 1) | 1);
+        dsb();
+        diag(91, rd(SMMU_CB0_VA + 0x000));
+        Ok(())
+    }
+
+    fn snapshot_smmu_faults() {
+        diag(17, rd(SMMU_CB0_VA + 0x058)); // FSR
+        diag(18, rd(SMMU_CB0_VA + 0x068)); // FSYNR0
+        diag(19, rd(SMMU_GR0_VA + 0x048)); // GFSR
+        diag(82, rd(SMMU_CB0_VA + 0x060)); // FAR_LO
+        diag(83, rd(SMMU_CB0_VA + 0x064)); // FAR_HI
+    }
+
+    fn parse_gpt_lun(host: &mut UfsHost, lun: u8, targets: &[&[u8]]) -> Result<(GptInfo, [Option<PartEntry>; 4]), u32> {
+        host.lun = lun;
+        let mut blk = [0u8; BLOCK];
+        host.read_block(1, &mut blk).map_err(|_| 0x210u32)?;
+        let hdr = parse_gpt_header(&blk).ok_or(0x211u32)?;
+        let mut found = [None; 4];
+        let entries_per_block = BLOCK / (hdr.entry_size as usize);
+        let total_blocks = (hdr.num_entries as usize + entries_per_block - 1) / entries_per_block;
+        for bi in 0..total_blocks {
+            host.read_block((hdr.entry_lba as u32) + bi as u32, &mut blk).map_err(|_| 0x212u32)?;
+            for ei in 0..entries_per_block {
+                let off = ei * (hdr.entry_size as usize);
+                if off + 128 > BLOCK {
+                    break;
+                }
+                let ent = &blk[off..off + 128];
+                if let Some(p) = parse_gpt_entry(ent) {
+                    for (ti, &tname) in targets.iter().enumerate() {
+                        if ti < 4 && gpt_entry_name_eq(ent, tname) {
+                            found[ti] = Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((hdr, found))
+    }
+
+    pub fn probe_to_diag() {
+        let t_start = counter();
+        for i in 0..128 {
+            diag(i, 0);
+        }
+        diag(0, DIAG_MAGIC);
+        diag(1, 0); // stage: start
+        diag(3, 0); // disk_wr_sect ALWAYS 0
+
+        let cap = rd(UFSHC_VA + 0x00);
+        let ver = rd(UFSHC_VA + 0x08);
+        let hcs = rd(UFSHC_VA + 0x30);
+        let hce = rd(UFSHC_VA + 0x34);
+        let utrlba_orig = rd(UFSHC_VA + 0x50);
+        let dbr = rd(UFSHC_VA + 0x58);
+        diag(5, cap);
+        diag(6, ver);
+        diag(7, hcs);
+        diag(8, utrlba_orig);
+
+        if hce & 1 == 0 || hcs & 3 != 3 || dbr != 0 {
+            diag(2, 0x001);
+            return;
+        }
+
+        if let Err(e) = setup_smmu_cb0() {
+            diag(1, 1);
+            diag(2, e);
+            return;
+        }
+        diag(1, 2); // smmu_ok
+
+        // Switch legacy UTRLBA cleanly to DMA_PA inside CB=0's mapped 2 MiB window.
+        wr(UFSHC_VA + 0x60, 0);
+        dsb();
+        let t0 = counter();
+        while rd(UFSHC_VA + 0x60) & 1 != 0 {
+            if counter().wrapping_sub(t0) > freq() / 2 {
+                diag(2, 0x002);
+                snapshot_smmu_faults();
+                return;
+            }
+        }
+        wr(UFSHC_VA + 0x50, DMA_PA + UTRL_OFF as u32);
+        wr(UFSHC_VA + 0x54, 0);
+        dsb();
+        wr(UFSHC_VA + 0x60, 1);
+        dsb();
+        diag(1, 3); // ufs_init_ok
+
+        let mut host = UfsHost {
+            lun: 0,
+            capacity: 0,
+            scsi_reads: 0,
+            bytes_read: 0,
+            last_ocs_resp: 0,
+            last_sense: 0,
+            usable: true,
+        };
+
+        // Read fDeviceInit flag (idn=0x01) and wake UFS device to ACTIVE power mode (no flash writes).
+        diag(118, host.query_read_flag(0x01).unwrap_or(0xffff_ffff));
+        diag(119, host.query_read_flag(0x02).unwrap_or(0xffff_ffff)); // fPermanentWPEn
+        let _ = host.start_active_power_mode();
+        // Wait briefly for LU initialization after SSU.
+        let t_wait = counter();
+        while counter().wrapping_sub(t_wait) < freq() / 50 {}
+
+        let mut lun_mask = 0u32;
+        for lun in 0u8..6 {
+            host.lun = lun;
+            let _ = host.test_unit_ready();
+            if let Ok(inq) = host.inquiry() {
+                if lun == 0 {
+                    for w in 0..4 {
+                        diag(87 + w, le32(&inq, 8 + 4 * w));
+                    }
+                }
+                if let Ok((bs, cap_blocks)) = host.read_capacity() {
+                    lun_mask |= 1 << lun;
+                    diag(22 + 2 * (lun as usize), bs);
+                    diag(23 + 2 * (lun as usize), cap_blocks);
+                } else {
+                    diag(86, ((lun as u32) << 16) | 2);
+                }
+            } else {
+                diag(86, ((lun as u32) << 16) | 1);
+            }
+            diag(4, host.scsi_reads);
+            diag(81, (host.bytes_read / 1024) as u32);
+            diag(84, host.last_ocs_resp);
+            diag(85, host.last_sense);
+        }
+        diag(21, lun_mask);
+        snapshot_smmu_faults();
+        if lun_mask & (1 | (1 << 4)) != (1 | (1 << 4)) {
+            diag(2, 0x003);
+            return;
+        }
+        diag(1, 4); // luns_ok
+
+        // Parse GPT on LUN 0 (sda: super, userdata).
+        let (super_p, _) = match parse_gpt_lun(&mut host, 0, &[b"super", b"userdata"]) {
+            Ok((hdr, found)) => {
+                let mut mask = 0u32;
+                diag(34, 1);
+                diag(35, hdr.num_entries);
+                diag(36, hdr.entry_size);
+                if let Some(p) = found[0] {
+                    mask |= 1;
+                    diag(38, p.first_lba as u32);
+                    diag(39, (p.first_lba >> 32) as u32);
+                    diag(40, p.last_lba as u32);
+                    diag(41, (p.last_lba >> 32) as u32);
+                }
+                if let Some(p) = found[1] {
+                    mask |= 2;
+                    diag(42, p.first_lba as u32);
+                    diag(43, (p.first_lba >> 32) as u32);
+                    diag(44, p.last_lba as u32);
+                    diag(45, (p.last_lba >> 32) as u32);
+                }
+                diag(37, mask);
+                (found[0], found[1])
+            }
+            Err(e) => {
+                diag(2, e);
+                diag(84, host.last_ocs_resp);
+                diag(85, host.last_sense);
+                snapshot_smmu_faults();
+                return;
+            }
+        };
+
+        // Parse GPT on LUN 4 (sde: modem_b, dsp_b, boot_b).
+        let modem_b = match parse_gpt_lun(&mut host, 4, &[b"modem_b", b"dsp_b", b"boot_b"]) {
+            Ok((hdr, found)) => {
+                let mut mask = 0u32;
+                diag(50, 1);
+                diag(51, hdr.num_entries);
+                diag(52, hdr.entry_size);
+                for &(k, base) in [(0usize, 54usize), (1, 58), (2, 62)].iter() {
+                    if let Some(p) = found[k] {
+                        mask |= 1 << k;
+                        diag(base, p.first_lba as u32);
+                        diag(base + 1, (p.first_lba >> 32) as u32);
+                        diag(base + 2, p.last_lba as u32);
+                        diag(base + 3, (p.last_lba >> 32) as u32);
+                    }
+                }
+                diag(53, mask);
+                found[0]
+            }
+            Err(e) => {
+                diag(2, e + 0x10);
+                diag(84, host.last_ocs_resp);
+                diag(85, host.last_sense);
+                snapshot_smmu_faults();
+                return;
+            }
+        };
+        diag(1, 5); // gpt_ok
+
+        // Read Android LP metadata on `super` (geom at +4096, primary hdr at +12288).
+        if let Some(sp) = super_p {
+            host.lun = 0;
+            let mut geom = [0u8; BLOCK];
+            let mut hdr = [0u8; BLOCK];
+            if host.read_block((sp.first_lba as u32) + 1, &mut geom).is_ok()
+                && host.read_block((sp.first_lba as u32) + 3, &mut hdr).is_ok()
+            {
+                let lp = parse_lp_info(&geom, &hdr);
+                diag(46, lp.geom_magic);
+                diag(47, lp.hdr_magic);
+                diag(48, lp.hdr_ver);
+                diag(49, lp.num_parts);
+            }
+        }
+        diag(1, 6); // super_ok
+
+        // Read-only FAT lookup + SHA-256 of modem_b:image/kiwi/amss20.bin.
+        if let Some(mb) = modem_b {
+            host.lun = 4;
+            let mut reader = UfsPartReader {
+                host: &mut host,
+                part_base_bytes: mb.first_lba * BLOCK as u64,
+                cached_lba: 0,
+                cache_valid: false,
+                cache: [0u8; BLOCK],
+            };
+            let mut boot = [0u8; 512];
+            if reader.read_bytes(0, &mut boot).is_ok() {
+                if let Some(bpb) = parse_fat_bpb(&boot) {
+                    diag(66, u32::from(bpb.fat_type));
+                    diag(67, bpb.bytes_per_sector);
+                    diag(68, bpb.sec_per_clus);
+                    if let Ok(ent) = fat_lookup_path(&mut reader, &bpb, &[b"image", b"kiwi", b"amss20.bin"]) {
+                        diag(69, ent.size);
+                        let mut scratch = [0u8; 16384];
+                        if let Ok((digest, clusters)) = fat_hash_file(&mut reader, &bpb, &ent, &mut scratch) {
+                            diag(70, clusters);
+                            for w in 0..8 {
+                                diag(72 + w, u32::from_be_bytes([
+                                    digest[4 * w], digest[4 * w + 1], digest[4 * w + 2], digest[4 * w + 3],
+                                ]));
+                            }
+                            diag(71, u32::from(digest == EXPECTED_AMSS20_SHA256));
+                            diag(1, 8); // DONE!
+                        } else {
+                            diag(2, 0x303);
+                        }
+                    } else {
+                        diag(2, 0x302);
+                    }
+                } else {
+                    diag(2, 0x301);
+                }
+            } else {
+                diag(2, 0x300);
+            }
+        } else {
+            diag(2, 0x304);
+        }
+
+        diag(4, host.scsi_reads);
+        diag(81, (host.bytes_read / 1024) as u32);
+        let f = freq();
+        diag(80, if f > 0 { ((counter().wrapping_sub(t_start)) * 1000 / f) as u32 } else { 0 });
+        diag(84, host.last_ocs_resp);
+        diag(85, host.last_sense);
+        snapshot_smmu_faults();
+    }
+}
+
+#[cfg(target_os = "none")]
+pub use hw::probe_to_diag;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemReader<'a>(&'a [u8]);
+    impl<'a> PartReader for MemReader<'a> {
+        fn read_bytes(&mut self, offset: u64, out: &mut [u8]) -> Result<(), ()> {
+            let start = offset as usize;
+            let end = start + out.len();
+            if end > self.0.len() {
+                return Err(());
+            }
+            out.copy_from_slice(&self.0[start..end]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gpt_and_lp_parsing() {
+        let mut lba1 = [0u8; 4096];
+        lba1[0..8].copy_from_slice(b"EFI PART");
+        lba1[48..56].copy_from_slice(&1000u64.to_le_bytes());
+        lba1[72..80].copy_from_slice(&2u64.to_le_bytes());
+        lba1[80..84].copy_from_slice(&64u32.to_le_bytes());
+        lba1[84..88].copy_from_slice(&128u32.to_le_bytes());
+        let hdr = parse_gpt_header(&lba1).unwrap();
+        assert_eq!(hdr.num_entries, 64);
+        assert_eq!(hdr.entry_size, 128);
+
+        let mut ent = [0u8; 128];
+        ent[0] = 1; // non-zero type GUID
+        ent[32..40].copy_from_slice(&100u64.to_le_bytes());
+        ent[40..48].copy_from_slice(&299u64.to_le_bytes());
+        for (i, &c) in b"modem_b".iter().enumerate() {
+            ent[56 + 2 * i] = c;
+        }
+        assert!(gpt_entry_name_eq(&ent, b"modem_b"));
+        assert!(!gpt_entry_name_eq(&ent, b"modem_a"));
+        assert_eq!(parse_gpt_entry(&ent), Some(PartEntry { first_lba: 100, last_lba: 299 }));
+
+        let mut geom = [0u8; 16];
+        geom[0..4].copy_from_slice(&0x616c_4467u32.to_le_bytes());
+        let mut lp_hdr = [0u8; 96];
+        lp_hdr[0..4].copy_from_slice(&0x414c_5030u32.to_le_bytes());
+        lp_hdr[4..6].copy_from_slice(&10u16.to_le_bytes());
+        lp_hdr[6..8].copy_from_slice(&2u16.to_le_bytes());
+        lp_hdr[84..88].copy_from_slice(&14u32.to_le_bytes());
+        let lp = parse_lp_info(&geom, &lp_hdr);
+        assert_eq!(lp, LpInfo { geom_magic: 0x616c_4467, hdr_magic: 0x414c_5030, hdr_ver: 0x000a_0002, num_parts: 14 });
+    }
+
+    fn write_short_ent(buf: &mut [u8], name83: &[u8; 11], attr: u8, clus: u32, size: u32) {
+        buf[0..11].copy_from_slice(name83);
+        buf[11] = attr;
+        buf[20..22].copy_from_slice(&((clus >> 16) as u16).to_le_bytes());
+        buf[26..28].copy_from_slice(&(clus as u16).to_le_bytes());
+        buf[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    #[test]
+    fn fat16_lookup_and_sha256_noncontiguous() {
+        // Synthetic FAT16 image: 512B/sec, 1 sec/clus, 1 reserved, 1 FAT of 32 secs, 512 root entries (32 secs), 4100 data clusters.
+        let bps = 512usize;
+        let reserved = 1usize;
+        let fat_secs = 32usize;
+        let root_secs = 32usize;
+        let first_data = reserved + fat_secs + root_secs;
+        let total_secs = first_data + 4100;
+        let mut img = vec![0u8; total_secs * bps];
+        img[11..13].copy_from_slice(&(bps as u16).to_le_bytes());
+        img[13] = 1;
+        img[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+        img[16] = 1;
+        img[17..19].copy_from_slice(&512u16.to_le_bytes());
+        img[22..24].copy_from_slice(&(fat_secs as u16).to_le_bytes());
+        img[32..36].copy_from_slice(&(total_secs as u32).to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+
+        let bpb = parse_fat_bpb(&img[..512]).unwrap();
+        assert_eq!(bpb.fat_type, 16);
+
+        let fat_off = reserved * bps;
+        let root_off = (reserved + fat_secs) * bps;
+        let data_off = first_data * bps;
+        // Root dir -> IMAGE (dir at cluster 2)
+        write_short_ent(&mut img[root_off..root_off + 32], b"IMAGE      ", 0x10, 2, 0);
+        // IMAGE dir -> KIWI (dir at cluster 3)
+        let c2 = data_off;
+        write_short_ent(&mut img[c2..c2 + 32], b"KIWI       ", 0x10, 3, 0);
+        // KIWI dir -> AMSS20.BIN (file at cluster 4 -> 6 -> EOC, 700 bytes)
+        let c3 = data_off + bps;
+        write_short_ent(&mut img[c3..c3 + 32], b"AMSS20  BIN", 0x20, 4, 700);
+        // FAT entries
+        img[fat_off + 4 * 2..fat_off + 4 * 2 + 2].copy_from_slice(&6u16.to_le_bytes());
+        img[fat_off + 6 * 2..fat_off + 6 * 2 + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+
+        let payload: Vec<u8> = (0..700).map(|i| ((i * 37) & 0xff) as u8).collect();
+        img[data_off + 2 * bps..data_off + 3 * bps].copy_from_slice(&payload[..512]);
+        img[data_off + 4 * bps..data_off + 4 * bps + 188].copy_from_slice(&payload[512..]);
+
+        let mut reader = MemReader(&img);
+        let ent = fat_lookup_path(&mut reader, &bpb, &[b"image", b"kiwi", b"amss20.bin"]).unwrap();
+        assert_eq!(ent.size, 700);
+        let mut scratch = [0u8; 256];
+        let (digest, clusters) = fat_hash_file(&mut reader, &bpb, &ent, &mut scratch).unwrap();
+        assert_eq!(clusters, 2);
+        let mut expected = sha256::Sha256::new();
+        expected.update(&payload);
+        assert_eq!(digest, expected.finish());
+    }
+
+    #[test]
+    fn fat32_lfn_lookup() {
+        let bps = 512usize;
+        let reserved = 1usize;
+        let fat_secs = 520usize;
+        let first_data = reserved + fat_secs;
+        let total_secs = first_data + 66000;
+        let mut img = vec![0u8; first_data * bps + 8 * bps];
+        img[11..13].copy_from_slice(&(bps as u16).to_le_bytes());
+        img[13] = 1;
+        img[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
+        img[16] = 1;
+        img[17..19].copy_from_slice(&0u16.to_le_bytes());
+        img[32..36].copy_from_slice(&(total_secs as u32).to_le_bytes());
+        img[36..40].copy_from_slice(&(fat_secs as u32).to_le_bytes());
+        img[44..48].copy_from_slice(&2u32.to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+
+        let bpb = parse_fat_bpb(&img[..512]).unwrap();
+        assert_eq!(bpb.fat_type, 32);
+        let data_off = first_data * bps;
+        // LFN entry for "amss20.bin" followed by mangled short name
+        let lfn = &mut img[data_off..data_off + 32];
+        lfn[0] = 0x41; // last, seq 1
+        lfn[11] = 0x0f;
+        let offs = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+        for (i, &ch) in b"amss20.bin\0".iter().enumerate() {
+            lfn[offs[i]..offs[i] + 2].copy_from_slice(&(ch as u16).to_le_bytes());
+        }
+        write_short_ent(&mut img[data_off + 32..data_off + 64], b"AMSS20~1BIN", 0x20, 3, 4);
+        img[data_off + bps..data_off + bps + 4].copy_from_slice(b"test");
+
+        let mut reader = MemReader(&img);
+        let ent = fat_lookup_path(&mut reader, &bpb, &[b"amss20.bin"]).unwrap();
+        assert_eq!(ent.size, 4);
+        let mut scratch = [0u8; 64];
+        let (digest, clusters) = fat_hash_file(&mut reader, &bpb, &ent, &mut scratch).unwrap();
+        assert_eq!(clusters, 1);
+        let mut expected = sha256::Sha256::new();
+        expected.update(b"test");
+        assert_eq!(digest, expected.finish());
+    }
+}
