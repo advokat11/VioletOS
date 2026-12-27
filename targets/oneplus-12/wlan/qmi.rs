@@ -342,6 +342,7 @@ impl Qmi {
         let mut at = 1usize;
         let mut rsp_seg = [0u8; 1 + 16 * 17];
         rsp_seg[0] = count.min(16) as u8;
+        diag(272, count as u32);
         let mut free = OFF_QMI_MEM;
         for i in 0..count.min(16) {
             if at + 9 > req.len() {
@@ -354,10 +355,17 @@ impl Qmi {
             let known = matches!(kind, 1 | 3 | 4 | 9);
             let addr = if known { dma_pa(free) } else { 0 };
             if known {
-                free += ((size as usize) + 0xffff) & !0xffff;
-                if free > OFF_QMI_LIMIT {
+                let aligned = ((size as usize) + 0xffff) & !0xffff;
+                if free + aligned > OFF_QMI_LIMIT {
                     return Err(0x332);
                 }
+                dma_zero(free, aligned);
+                free += aligned;
+            }
+            if i < 4 {
+                diag(273 + 3 * i, addr as u32);
+                diag(274 + 3 * i, size);
+                diag(275 + 3 * i, kind);
             }
             let o = 1 + 17 * i;
             qmi_pack_mem_rsp_seg(&mut rsp_seg[o..o + 17], addr, size, kind, 0);
@@ -429,6 +437,7 @@ impl Qmi {
         let n = b.finish();
         self.ask(mhi, &msg[..n], false)?;
         self.mem_free = free + ((phy_ucode.len() + 0xffff) & !0xffff);
+        diag(311, dma_pa(self.mem_free) as u32);
 
         // 0x38 FW_READY
         self.wait_sig(mhi, 0x38, 20)?;

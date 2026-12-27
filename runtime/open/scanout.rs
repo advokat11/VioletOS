@@ -62,6 +62,19 @@ fn intf_reg(off: usize) -> u32 {
     unsafe { ((INTF + off) as *const u32).read_volatile() }
 }
 
+/// OnePlus 12 (SM8650): read-only CMD-mode INTF_1 beam tracker mapped at 0x0980_4000.
+#[cfg(all(waffle_beam, not(moto_board), not(fogona_beam)))]
+#[path = "../../targets/oneplus-12/beam.rs"]
+mod waffle_beam;
+
+#[cfg(all(waffle_beam, not(moto_board), not(fogona_beam)))]
+const WAFFLE_INTF: usize = 0x0980_4000;
+
+#[cfg(all(waffle_beam, not(moto_board), not(fogona_beam)))]
+fn waffle_intf_reg(off: usize) -> u32 {
+    unsafe { ((WAFFLE_INTF + off) as *const u32).read_volatile() }
+}
+
 /// Rows ahead of the scan line the display engine has already fetched.
 #[cfg(not(fogona_beam))]
 const MARGIN: u32 = 32;
@@ -107,6 +120,8 @@ pub struct Beam {
     /// Fogona: VSync timestamp (`Pos::frame_start()`) of the last believed beam read.
     #[cfg(fogona_beam)]
     last_vsync: Option<u64>,
+    #[cfg(all(waffle_beam, not(moto_board), not(fogona_beam)))]
+    waffle_scan: Option<waffle_beam::WaffleScanner>,
 }
 
 impl Beam {
@@ -233,7 +248,50 @@ impl Beam {
         }
         (now.saturating_sub(self.moved_ns) < STALLED_NS).then_some(line)
     }
-    #[cfg(not(any(moto_board, fogona_board, fogona_beam)))]
+    #[cfg(all(waffle_beam, not(moto_board), not(fogona_beam)))]
+    fn read(&mut self, now: u64) -> Option<u32> {
+        let sc = self.waffle_scan.get_or_insert_with(waffle_beam::WaffleScanner::new);
+        let (pos, event) = sc.step(&mut waffle_intf_reg, &mut sys::now_ns);
+        match event {
+            waffle_beam::Event::Nothing => {}
+            waffle_beam::Event::On { calib } => {
+                let period = calib.period_ns();
+                crate::log!(
+                    "scanout: waffle beam on: INTF_1 at 0xae36000, {} hw lines a frame, {}.{:03} ms ({}.{:02} Hz), burst {} lines in {} reads, {} wraps",
+                    calib.vtotal, period / 1_000_000, period / 1000 % 1000,
+                    100_000_000_000u64 / period.max(1) / 100, 100_000_000_000u64 / period.max(1) % 100,
+                    calib.lines, calib.samples, calib.wraps,
+                );
+            }
+            waffle_beam::Event::Off(why) => {
+                crate::log!("scanout: waffle beam refused: {:?}; keeping 120.7 Hz clock", why);
+            }
+        }
+        match pos {
+            Some(p) => {
+                self.period_ns = p.period_ns;
+                if p.line + 200 < self.line || self.frame_ns == 0 {
+                    self.frame = self.frame.wrapping_add(1);
+                    self.frame_ns = p.frame_start;
+                }
+                self.line = p.line;
+                self.moved_ns = now;
+                Some(p.line)
+            }
+            None => {
+                if self.period_ns == 0 {
+                    self.period_ns = QEMU_PERIOD_NS;
+                }
+                let frame = now / self.period_ns;
+                if frame != self.frame {
+                    self.frame = frame;
+                    self.frame_ns = frame * self.period_ns;
+                }
+                None
+            }
+        }
+    }
+    #[cfg(not(any(moto_board, fogona_board, fogona_beam, waffle_beam)))]
     fn read(&mut self, now: u64) -> Option<u32> {
         let frame = now / QEMU_PERIOD_NS;
         if frame != self.frame {

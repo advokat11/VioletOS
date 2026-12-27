@@ -498,7 +498,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     env_kv = {
         k: env_snapshot.get(k, "")
         for k in (
-            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
+            "VIOLET_TURNIP_PLAY", "VIOLET_GPU_RATE_DIAG", "VIOLET_GPU_GOVERNOR", "VIOLET_GPU_CHECK_STAGING", "VIOLET_GPU_SUBMIT", "VIOLET_TEST_USB_PROMPTS", "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM", "VIOLET_WAFFLE_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
             "VIOLET_NO_BLUETOOTH", "VIOLET_OPEN_OPT",
@@ -636,6 +636,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
             *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
               and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
+            *(["--cfg", "waffle_beam"] if target == "qemu" and name in ("open", "display")
+              and env_snapshot.get("VIOLET_WAFFLE_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),
             *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
             *(["--cfg", "fp_service"] if name == "display" and fingerprint_backend is not None else []),

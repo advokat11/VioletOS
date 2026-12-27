@@ -115,10 +115,12 @@ def main():
         )
         run([*common, "-c", out / "waffle_wlan_fw.S", "-o", out / "waffle_wlan_fw.o"])
         radio_objs.append(out / "waffle_wlan_fw.o")
+    if not a.qemu:
+        os.environ["VIOLET_WAFFLE_BEAM"] = "1"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
-               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS"]),
-               *(["-DWAFFLE_WLAN"] if wlan_ok else []),
+               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS", "-DWAFFLE_BEAM"]),
+               *(["-DWAFFLE_WLAN", "-DWAFFLE_BT"] if wlan_ok else []),
                *(["-DWAFFLE_USB"] if a.usb else [])]
 
     from firmware import prepare

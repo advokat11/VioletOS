@@ -25,6 +25,10 @@ mod ui;
 #[cfg(fogona_beam)]
 #[path = "../../targets/moto-g-play-2024/intf_beam.rs"]
 mod intf_beam;
+/// OnePlus 12 (SM8650): read-only CMD-mode INTF_1 beam tracker.
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+#[path = "../../targets/oneplus-12/beam.rs"]
+mod waffle_beam;
 /// Which rows of the Moto G Play 2024's cached scanout Display's cache may hold.
 #[cfg(fogona_cached_scanout)]
 #[path = "../../targets/moto-g-play-2024/scanout_cache.rs"]
@@ -75,6 +79,8 @@ const DSI0: usize = 0x0982_3000;
 /// it with the other MDSS pages (FG_DISPLAY_MDSS_VA + 6 pages, FG_INTF_1).
 #[cfg(fogona_beam)]
 const INTF: usize = 0x0983_6000;
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+const WAFFLE_INTF: usize = 0x0982_4000;
 const DSI_START: usize = 0x000;
 const DSI_VM_CMD_CON: usize = 0x130;
 const DSI_VM_CMD_DATA0: usize = 0x134;
@@ -520,6 +526,19 @@ static mut SCAN: intf_beam::Scanner = intf_beam::Scanner::new();
 #[cfg(fogona_beam)]
 fn scan() -> &'static mut intf_beam::Scanner {
     unsafe { &mut *core::ptr::addr_of_mut!(SCAN) }
+}
+
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+fn waffle_intf(off: usize) -> u32 {
+    unsafe { ((WAFFLE_INTF + off) as *const u32).read_volatile() }
+}
+
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+static mut WAFFLE_SCAN: waffle_beam::WaffleScanner = waffle_beam::WaffleScanner::new();
+
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+fn waffle_scan() -> &'static mut waffle_beam::WaffleScanner {
+    unsafe { &mut *core::ptr::addr_of_mut!(WAFFLE_SCAN) }
 }
 
 fn ovl(reg: usize) -> u32 {
@@ -1866,6 +1885,10 @@ impl Board {
         if scan().on() {
             return scan().step(&mut intf, &mut clock_ns).0.map(|p| (p.line, p.vtotal));
         }
+        #[cfg(all(waffle_beam, not(fogona_beam)))]
+        if waffle_scan().on() {
+            return waffle_scan().step(&mut waffle_intf, &mut clock_ns).0.map(|p| (p.line, p.vtotal));
+        }
         None
     }
 
@@ -1876,6 +1899,10 @@ impl Board {
         #[cfg(fogona_beam)]
         if scan().probing() {
             let _ = scan().step(&mut intf, &mut clock_ns);
+        }
+        #[cfg(all(waffle_beam, not(fogona_beam)))]
+        if waffle_scan().probing() {
+            let _ = waffle_scan().step(&mut waffle_intf, &mut clock_ns);
         }
     }
 }

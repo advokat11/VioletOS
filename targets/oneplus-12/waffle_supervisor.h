@@ -19,6 +19,9 @@ enum {
   WAFFLE_UFS_DIAG_USB_VA = 0x49126000u,
   WAFFLE_WLAN_DIAG_VA = 0x0c028000u,
   WAFFLE_WLAN_DIAG_USB_VA = 0x49127000u,
+  WAFFLE_BT_DIAG_VA = 0x0c029000u,
+  WAFFLE_BT_DIAG_USB_VA = 0x49125000u,
+  WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
 
 #ifdef WAFFLE_USB
@@ -83,6 +86,7 @@ static inline void waffle_usb_irq(void) {
     }
   }
 }
+#endif /* WAFFLE_USB */
 
 #ifdef WAFFLE_POWER
 static inline void waffle_power_diag_init(void) {
@@ -141,8 +145,43 @@ static inline void waffle_wlan_init(void) {
                               seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
     }
   }
+#ifdef WAFFLE_BT
+  seL4_CPtr btframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(btframe, &procs[RADIO].task, WAFFLE_BT_DIAG_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(btframe, &procs[USB_DIAG].task, WAFFLE_BT_DIAG_USB_VA, seL4_CanRead);
+#endif
+  /* Share the two BT HCI1 pages (0x49270000..0x49272000) already mapped at
+   * 0x09440000 in services/bluetooth into RADIO at 0x0b040000. */
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.pa == 0x49270000u || d.pa == 0x49271000u) {
+      seL4_Word va = 0x0b040000u + (d.pa - 0x49270000u);
+      map_shared(d.frame, &procs[RADIO].task, va, seL4_AllRights);
+    }
+  }
+#endif
 }
 #endif
+#ifdef WAFFLE_BEAM
+static inline void waffle_beam_init(void) {
+  if (!procs[OPEN_RT].task.pd) return;
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.pa == 0x0ae36000u) {
+      ensure_table(&procs[OPEN_RT].task, WAFFLE_BEAM_OPEN_VA);
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[OPEN_RT].task.pd, WAFFLE_BEAM_OPEN_VA,
+                              seL4_CanRead, seL4_ARM_ExecuteNever));
+      break;
+    }
+  }
+}
+#endif
+#ifdef WAFFLE_USB
 static inline void waffle_diag_init(void) {
   if (!procs[USB_DIAG].task.pd) return;
   seL4_CPtr frame = create(ram, seL4_ARM_SmallPageObject);

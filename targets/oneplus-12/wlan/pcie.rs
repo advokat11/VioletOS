@@ -222,6 +222,9 @@ pub fn bring_up() -> Result<u32, u32> {
     if existing != 0 && existing != 0x8001_1400 {
         return Err(0x130);
     }
+    // Evict any stale dirty cache lines left in 0xb000_0000..0xb200_0000 by ABL
+    // before SMMU CB=40 and WCN7850 access DMA RAM directly.
+    civac(DMA_VA, DMA_BYTES);
     dma_zero(OFF_L1, 0x2000);
     let l1_idx = (DMA_PA as usize) >> 30;
     let l2_idx = ((DMA_PA as usize) >> 21) & 511;

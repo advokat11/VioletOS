@@ -25,6 +25,8 @@ pub struct Mhi {
 
 #[cfg(target_os = "none")]
 static mut IPCR_RX_SCRATCH: [u8; 8192] = [0u8; 8192];
+#[cfg(target_os = "none")]
+static mut RDDM_SCAN_BUF: [u8; 4096] = [0u8; 4096];
 
 #[cfg(target_os = "none")]
 impl Mhi {
@@ -195,6 +197,71 @@ impl Mhi {
         wr32(self.bhie + 0x60, dma_pa(OFF_VEC) as u32);
         wr32(self.bhie + 0x68, (16 * nvec) as u32);
         wr32(self.bhie + 0x70, 0x0345_6789);
+    }
+
+    /// Wait for the WCN7850 RDDM crash dump and extract up to 4 ASCII assert snippets
+    /// into `WLAN_DIAG` words `128..256` (status in `120..123`).
+    pub fn harvest_rddm(&self) {
+        if self.ee() != EE_RDDM {
+            return;
+        }
+        let t0 = counter();
+        let timeout = freq() * 4;
+        let mut s;
+        loop {
+            s = rd32(self.bhie + 0x78);
+            if (s >> 30) != 0 || counter().wrapping_sub(t0) > timeout {
+                break;
+            }
+        }
+        diag(120, s);
+        diag(121, rd32(self.bhie + 0x7c));
+        if (s >> 30) != 2 {
+            return;
+        }
+        const NEEDLES: [&[u8]; 5] = [b"ASSERT", b"assert", b"FATAL", b"fatal", b".c:"];
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(RDDM_SCAN_BUF) };
+        dma_read(OFF_FW, &mut buf[..2048]);
+        for w in 0..512 {
+            let o = 4 * w;
+            let word = u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+            diag(512 + w, word);
+        }
+        let mut hits = 0usize;
+        let mut first_hit_off = 0u32;
+        let mut off = 0usize;
+        while off < 0x78_0000 && hits < 4 {
+            dma_read(OFF_FW + off, buf);
+            let mut pos = 0usize;
+            while pos + 6 < buf.len() && hits < 4 {
+                let mut matched = false;
+                for &needle in &NEEDLES {
+                    if pos + needle.len() <= buf.len() && &buf[pos..pos + needle.len()] == needle {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    if hits == 0 {
+                        first_hit_off = (off + pos) as u32;
+                    }
+                    let start = pos.saturating_sub(32).min(buf.len() - 128);
+                    let base = 128 + hits * 32;
+                    for w in 0..32 {
+                        let o = start + 4 * w;
+                        let word = u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+                        diag(base + w, word);
+                    }
+                    hits += 1;
+                    pos += 128;
+                } else {
+                    pos += 1;
+                }
+            }
+            off += buf.len();
+        }
+        diag(122, hits as u32);
+        diag(123, first_hit_off);
     }
 
     /// Start IPCR channels 20 (TX) and 21 (RX).

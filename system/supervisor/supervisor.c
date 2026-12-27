@@ -1119,16 +1119,28 @@ static struct device_page devices[] = {
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
     {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
 #ifdef WAFFLE_WLAN
-    // OnePlus 12: GCC PCIe0/aggre page (strictly below USB 0x00139000).
+    // OnePlus 12: GCC PCIe0/aggre page (strictly below GCC wrap2 / USB 0x00139000).
     {RADIO, 0x00110000, 0x0c000000, 0},
+#endif
+#ifdef WAFFLE_BT
+    // OnePlus 12: GCC wrap2_s6 (0x1e754..0x1e770) & wrap2_core/ahb (0x2328c..0x232a4).
+    {RADIO, 0x0011e000, 0x0c030000, 0}, {RADIO, 0x00123000, 0x0c031000, 0},
 #endif
 #if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
     // OnePlus 12, developer builds: USB's clocks and controller (targets/oneplus-12/usb.rs).
     {USB_DIAG, 0x00139000, 0x0a639000, 0},
+#endif
 #ifdef WAFFLE_WLAN
-    // OnePlus 12: GCC, PARF, PHY (strictly between USB 0x00139000 and UFSHC 0x01d84000).
+    // OnePlus 12: GCC (strictly between USB 0x00139000 and BT UART 0x00898000).
     {RADIO, 0x00152000, 0x0c001000, 0}, {RADIO, 0x0016b000, 0x0c002000, 0},
     {RADIO, 0x0016c000, 0x0c003000, 0},
+#endif
+#ifdef WAFFLE_BT
+    // OnePlus 12: QUPv3 SE14 GENI HS-UART (WCN7850 "Hamilton" Bluetooth).
+    {RADIO, 0x00898000, 0x0c032000, 0},
+#endif
+#ifdef WAFFLE_WLAN
+    // OnePlus 12: PARF, PHY (strictly between BT UART 0x00898000 and UFSHC 0x01d84000).
     {RADIO, 0x01c00000, 0x0c004000, 0}, {RADIO, 0x01c01000, 0x0c005000, 0},
     {RADIO, 0x01c06000, 0x0c006000, 0}, {RADIO, 0x01c07000, 0x0c007000, 0},
 #endif
@@ -1140,9 +1152,12 @@ static struct device_page devices[] = {
     // OnePlus 12: TCSR PCIe0 refclk page (between UFSHC and USB 0x0a60c000).
     {RADIO, 0x01ff1000, 0x0c008000, 0},
 #endif
+#if defined(WAFFLE_USB) && defined(WAFFLE_TOUCH)
     {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
-#elif defined(WAFFLE_UFS)
-    {STORAGE, 0x01d84000, 0x0c100000, 0},
+#endif
+#ifdef WAFFLE_BEAM
+    // OnePlus 12: MDSS INTF_1 (read-only beam counter for DISPLAY & OPEN_RT).
+    {DISPLAY, 0x0ae36000, 0x09824000, 0},
 #endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: TSENS0..2 TM, SPMI v7 core/cnfg/obsrvr/chnls (targets/oneplus-12/power.rs).
@@ -1158,9 +1173,14 @@ static struct device_page devices[] = {
     {POWER, 0x0c700000, 0x09600000, 0, 20}, {POWER, 0x0c800000, 0x09700000, 0, 20},
 #endif
 #ifdef WAFFLE_WLAN
-    // OnePlus 12: WCN7850 TLMM pins 16..19 (strictly below TOUCH 0x0f130000).
+    // OnePlus 12: WCN7850 TLMM pins 16..19 (strictly below BT TLMM 24..27 / TOUCH 0x0f130000).
     {RADIO, 0x0f110000, 0x0c009000, 0}, {RADIO, 0x0f111000, 0x0c00a000, 0},
     {RADIO, 0x0f112000, 0x0c00b000, 0}, {RADIO, 0x0f113000, 0x0c00c000, 0},
+#endif
+#ifdef WAFFLE_BT
+    // OnePlus 12: QUPv3 SE14 BT UART TLMM pins 24..27 (CTS, RTS, TX, RX).
+    {RADIO, 0x0f118000, 0x0c034000, 0}, {RADIO, 0x0f119000, 0x0c035000, 0},
+    {RADIO, 0x0f11a000, 0x0c036000, 0}, {RADIO, 0x0f11b000, 0x0c037000, 0},
 #endif
 #ifdef WAFFLE_TOUCH
     // OnePlus 12: the touch controller's pins, a TLMM page each: MISO, MOSI,
@@ -2365,6 +2385,7 @@ static void wire(void) {
     device_attrs = (devices[i].pa >= 0x40000000
 #ifdef WAFFLE_WLAN
                     && !(devices[i].pa >= 0x60000000 && devices[i].pa < 0x60600000)
+                    && !(devices[i].pa >= 0xb0000000 && devices[i].pa < 0xb2000000)
 #endif
                    ) ? seL4_ARM_PageCacheable : 0;
 #endif
@@ -2677,6 +2698,9 @@ static void wire(void) {
 #ifdef WAFFLE_WLAN
   waffle_wlan_init();
 #endif
+#ifdef WAFFLE_BEAM
+  waffle_beam_init();
+#endif
   if (procs[CAMERA].package) {
     // Only the Open Runtime talks to Camera, through one shared page
     // (services/camera/process.rs): its requests and Camera's state. The
@@ -2778,12 +2802,17 @@ static void wire(void) {
     if (d.pa >= 0x81c60000 && d.pa < 0x81c68000)
       ro = true;
 #endif
+#ifdef WAFFLE_BEAM
+    if (d.pa == 0x0ae36000)
+      ro = true;
+#endif
     seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;
     if (d.pa >= 0x40000000
 #ifdef WAFFLE_WLAN
         && !(d.pa >= 0x60000000 && d.pa < 0x60600000)
+        && !(d.pa >= 0xb0000000 && d.pa < 0xb2000000)
 #endif
        ) attrs |= seL4_ARM_PageCacheable;
     for (unsigned k = 0; k < d.pieces; k++) {

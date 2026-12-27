@@ -1,5 +1,6 @@
 //! OnePlus 12 (SM8650 / "waffle") WCN7850 Wi-Fi driver module.
 
+pub mod bt_hci;
 pub mod ce_htc_wmi;
 pub mod dp;
 pub mod hw;
@@ -123,5 +124,113 @@ mod tests {
         let w3 = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
         assert_eq!(w3 & 3, 2);
         assert_ne!(w3 & (1 << 22), 0);
+    }
+
+    #[test]
+    fn htc_credit_trailer_parsing() {
+        let t4 = [1u8, 4, 0, 0, 2, 3, 0, 0];
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&t4, 2), 3);
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&t4, 1), 0);
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&t4, 0), 0);
+
+        let t2 = [1u8, 2, 0, 0, 2, 5];
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&t2, 2), 5);
+
+        let multi = [
+            2u8, 4, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd,
+            1u8, 8, 0, 0, 1, 9, 0, 0, 2, 4, 0, 0,
+            1u8, 4, 0, 0, 2, 2, 0, 0,
+        ];
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&multi, 2), 6);
+
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&[1u8, 8, 0, 0, 2, 7], 2), 0);
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&[1u8, 0, 0, 0, 2, 7], 2), 0);
+        assert_eq!(ce_htc_wmi::parse_htc_credits(&[], 2), 0);
+    }
+
+    #[test]
+    fn bt_rcg2_nvm_patch_and_h4_len() {
+        // 7.3728 MHz (384 / 15625) and 51.2 MHz (64 / 375)
+        let (m, n, d) = bt_hci::rcg2_mnd(384, 15625);
+        assert_eq!(m, 384);
+        assert_eq!(n, (!(15625 - 384u32)) & 0xffff);
+        assert_eq!(d, (!15625u32) & 0xffff);
+
+        let (m2, n2, d2) = bt_hci::rcg2_mnd(64, 375);
+        assert_eq!(m2, 64);
+        assert_eq!(n2, (!(375 - 64u32)) & 0xffff);
+        assert_eq!(d2, (!375u32) & 0xffff);
+
+        // Synthetic TLV type 2 NVM containing tag 17 (HCI, IBS=1), legacy 1-byte tag 27,
+        // and Hamilton 12-byte tag 27 (where byte 1 bit 0 is SIBS/deep-sleep enable).
+        let mut nvm = Vec::new();
+        let body_len = (12 + 4 + 12 + 12) as u32;
+        nvm.extend_from_slice(&((body_len << 8) | 2).to_le_bytes());
+        // Tag 17
+        nvm.extend_from_slice(&17u16.to_le_bytes());
+        nvm.extend_from_slice(&4u16.to_le_bytes());
+        nvm.extend_from_slice(&[0u8; 8]);
+        nvm.extend_from_slice(&[0x83, 0x00, 0x00, 0x00]);
+        // Tag 27 (Hamilton 12-byte format from real hmtnv20.bin)
+        nvm.extend_from_slice(&27u16.to_le_bytes());
+        nvm.extend_from_slice(&12u16.to_le_bytes());
+        nvm.extend_from_slice(&[0u8; 8]);
+        nvm.extend_from_slice(&[0x01, 0x01, 0x0a, 0x28, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x01]);
+
+        assert!(bt_hci::patch_nvm_for_h4(&mut nvm, bt_hci::QCA_BAUDRATE_3200000).unwrap());
+        assert_eq!(nvm[4 + 12], 0x03); // IBS cleared
+        assert_eq!(nvm[4 + 13], bt_hci::QCA_BAUDRATE_3200000);
+        assert_eq!(nvm[4 + 16 + 12], 0x01); // Hamilton byte 0 preserved
+        assert_eq!(nvm[4 + 16 + 13], 0x00); // Hamilton byte 1 bit 0 (SIBS) cleared
+
+        // Legacy 1-byte tag 27 still clears byte 0 bit 0
+        let mut legacy = Vec::new();
+        let legacy_len = (12 + 4 + 12 + 1) as u32;
+        legacy.extend_from_slice(&((legacy_len << 8) | 2).to_le_bytes());
+        legacy.extend_from_slice(&17u16.to_le_bytes());
+        legacy.extend_from_slice(&4u16.to_le_bytes());
+        legacy.extend_from_slice(&[0u8; 8]);
+        legacy.extend_from_slice(&[0x83, 0x00, 0x00, 0x00]);
+        legacy.extend_from_slice(&27u16.to_le_bytes());
+        legacy.extend_from_slice(&1u16.to_le_bytes());
+        legacy.extend_from_slice(&[0u8; 8]);
+        legacy.push(0x01);
+        assert!(bt_hci::patch_nvm_for_h4(&mut legacy, bt_hci::QCA_BAUDRATE_3200000).unwrap());
+        assert_eq!(legacy[4 + 16 + 12], 0x00);
+
+        // H4 packet length decoder
+        assert_eq!(bt_hci::h4_packet_len(&[0x01, 0x03, 0x0c, 0x00]), Some(4));
+        assert_eq!(bt_hci::h4_packet_len(&[0x01, 0x00, 0xfc, 0x05]), Some(9));
+        assert_eq!(bt_hci::h4_packet_len(&[0x02, 0x01, 0x00, 0x0a, 0x00]), Some(15));
+        assert_eq!(bt_hci::h4_packet_len(&[0x04, 0x0e, 0x04]), Some(7));
+        assert_eq!(bt_hci::h4_packet_len(&[0x02, 0x01, 0x00]), None);
+        assert_eq!(bt_hci::h4_packet_len(&[0x00, 0x01, 0x02, 0x03]), None);
+    }
+
+    #[test]
+    fn bt_h4_parser_skips_vse_logs_and_resyncs() {
+        let mut ring = [0u8; 4096];
+        let mut p = bt_hci::H4Parser::new();
+        // Push two large 0x04 0xff debug VSE packets (>350 bytes total, exceeding the old 300B buffer).
+        for fill in [0xaa_u8, 0xbb_u8] {
+            p.push(&mut ring, 0x04);
+            p.push(&mut ring, 0xff);
+            p.push(&mut ring, 190);
+            for _ in 0..190 {
+                p.push(&mut ring, fill);
+            }
+        }
+        // Stray non-H4 byte before the real HCI_Reset Command Complete.
+        p.push(&mut ring, 0x00);
+        let reset_cc = [0x04u8, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00];
+        for &b in &reset_cc {
+            p.push(&mut ring, b);
+        }
+        let mut out = [0u8; 300];
+        let got = p.pop_matching_event(&ring, &mut out, 0x0e, 0x0c03).unwrap();
+        assert_eq!(got, reset_cc.len());
+        assert_eq!(&out[..got], &reset_cc);
+        assert!(p.skipped_vse >= 2);
+        assert_eq!(p.first_non_h4, 0x00);
     }
 }

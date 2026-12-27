@@ -1039,8 +1039,8 @@ mod hw {
             }
         };
 
-        // Parse GPT on LUN 4 (sde: modem_b, dsp_b, boot_b).
-        let modem_b = match parse_gpt_lun(&mut host, 4, &[b"modem_b", b"dsp_b", b"boot_b"]) {
+        // Parse GPT on LUN 4 (sde: modem_b, dsp_b, boot_b, bluetooth_b).
+        let (modem_b, bt_b) = match parse_gpt_lun(&mut host, 4, &[b"modem_b", b"dsp_b", b"boot_b", b"bluetooth_b"]) {
             Ok((hdr, found)) => {
                 let mut mask = 0u32;
                 diag(50, 1);
@@ -1055,8 +1055,11 @@ mod hw {
                         diag(base + 3, (p.last_lba >> 32) as u32);
                     }
                 }
+                if found[3].is_some() {
+                    mask |= 1 << 3;
+                }
                 diag(53, mask);
-                found[0]
+                (found[0], found[3])
             }
             Err(e) => {
                 diag(2, e + 0x10);
@@ -1153,8 +1156,78 @@ mod hw {
                                 }
                             }
                             if sha_ok && phy_len > 0 {
+                                // Best-effort strictly read-only staging of bluetooth_b:image/{hmtbtfw20.tlv, hmtnv20.bin}.
+                                let mut bt_fw_off = 0usize;
+                                let mut bt_fw_len = 0usize;
+                                let mut bt_nvm_off = 0usize;
+                                let mut bt_nvm_len = 0usize;
+                                let mut next_off = (phy_off + phy_len + 0xfff) & !0xfff;
+                                if let Some(btp) = bt_b {
+                                    let mut bt_reader = UfsPartReader {
+                                        host: &mut host,
+                                        part_base_bytes: btp.first_lba * BLOCK as u64,
+                                        cached_lba: 0,
+                                        cache_valid: false,
+                                        cache: [0u8; BLOCK],
+                                    };
+                                    let mut bt_boot = [0u8; 512];
+                                    if bt_reader.read_bytes(0, &mut bt_boot).is_ok() {
+                                        if let Some(bt_bpb) = parse_fat_bpb(&bt_boot) {
+                                            if let Ok(fent) = fat_lookup_path(&mut bt_reader, &bt_bpb, &[b"image", b"hmtbtfw20.tlv"]) {
+                                                if next_off + (fent.size as usize) <= FW_STAGE_BYTES {
+                                                    let mut copied = 0usize;
+                                                    let fres = fat_hash_file_into(&mut bt_reader, &bt_bpb, &fent, &mut scratch, |chunk| {
+                                                        if copied + chunk.len() <= fent.size as usize {
+                                                            unsafe {
+                                                                core::ptr::copy_nonoverlapping(
+                                                                    chunk.as_ptr(),
+                                                                    (FW_STAGE_VA + next_off + copied) as *mut u8,
+                                                                    chunk.len(),
+                                                                );
+                                                            }
+                                                            copied += chunk.len();
+                                                        }
+                                                    });
+                                                    if fres.is_ok() && copied == fent.size as usize {
+                                                        bt_fw_off = next_off;
+                                                        bt_fw_len = copied;
+                                                        next_off = (next_off + copied + 0xfff) & !0xfff;
+                                                    }
+                                                }
+                                            }
+                                            if let Ok(nent) = fat_lookup_path(&mut bt_reader, &bt_bpb, &[b"image", b"hmtnv20.bin"]) {
+                                                if next_off + (nent.size as usize) <= FW_STAGE_BYTES {
+                                                    let mut copied = 0usize;
+                                                    let nres = fat_hash_file_into(&mut bt_reader, &bt_bpb, &nent, &mut scratch, |chunk| {
+                                                        if copied + chunk.len() <= nent.size as usize {
+                                                            unsafe {
+                                                                core::ptr::copy_nonoverlapping(
+                                                                    chunk.as_ptr(),
+                                                                    (FW_STAGE_VA + next_off + copied) as *mut u8,
+                                                                    chunk.len(),
+                                                                );
+                                                            }
+                                                            copied += chunk.len();
+                                                        }
+                                                    });
+                                                    if nres.is_ok() && copied == nent.size as usize {
+                                                        bt_nvm_off = next_off;
+                                                        bt_nvm_len = copied;
+                                                        next_off = (next_off + copied + 0xfff) & !0xfff;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 civac(FW_STAGE_VA + amss_off, staged_amss);
                                 civac(FW_STAGE_VA + phy_off, phy_len);
+                                if bt_fw_len > 0 {
+                                    civac(FW_STAGE_VA + bt_fw_off, bt_fw_len);
+                                }
+                                if bt_nvm_len > 0 {
+                                    civac(FW_STAGE_VA + bt_nvm_off, bt_nvm_len);
+                                }
                                 unsafe {
                                     let hdr = FW_STAGE_VA as *mut u32;
                                     hdr.add(0).write_volatile(FW_STAGE_MAGIC);
@@ -1163,20 +1236,26 @@ mod hw {
                                     hdr.add(4).write_volatile(phy_off as u32);
                                     hdr.add(5).write_volatile(phy_len as u32);
                                     hdr.add(6).write_volatile(1);
-                                    hdr.add(7).write_volatile((phy_off + phy_len) as u32);
+                                    hdr.add(7).write_volatile(next_off as u32);
                                     for w in 0..8 {
                                         hdr.add(8 + w).write_volatile(u32::from_be_bytes([
                                             digest[4 * w], digest[4 * w + 1], digest[4 * w + 2], digest[4 * w + 3],
                                         ]));
                                     }
+                                    hdr.add(16).write_volatile(bt_fw_off as u32);
+                                    hdr.add(17).write_volatile(bt_fw_len as u32);
+                                    hdr.add(18).write_volatile(bt_nvm_off as u32);
+                                    hdr.add(19).write_volatile(bt_nvm_len as u32);
                                     dsb();
                                     hdr.add(1).write_volatile(1); // ready = 1 LAST
                                 }
-                                civac(FW_STAGE_VA, 64);
+                                civac(FW_STAGE_VA, 128);
                                 diag(120, FW_STAGE_MAGIC);
                                 diag(121, 1);
                                 diag(122, staged_amss as u32);
                                 diag(123, phy_len as u32);
+                                diag(124, bt_fw_len as u32);
+                                diag(125, bt_nvm_len as u32);
                             }
                             diag(1, 8); // DONE!
                         } else {

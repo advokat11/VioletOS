@@ -24,17 +24,24 @@ pub const ATU_VA: usize = 0x0c01_5000; // PA 0x6000_1000
 pub const CONF_VA: usize = 0x0c01_6000; // PA 0x6010_0000 (1 page)
 pub const CMDDB_VA: usize = 0x0c02_0000; // PA 0x81c6_0000 (32 KiB RO = 8 pages)
 pub const DIAG_VA: usize = 0x0c02_8000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_7000
+pub const BT_DIAG_VA: usize = 0x0c02_9000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_5000
+pub const GCC_11E_VA: usize = 0x0c03_0000; // PA 0x0011_e000 (gcc_qupv3_wrap2_s6)
+pub const GCC_123_VA: usize = 0x0c03_1000; // PA 0x0012_3000 (gcc_qupv3_wrap2_core/m_ahb/s_ahb)
+pub const BT_UART_VA: usize = 0x0c03_2000; // PA 0x0089_8000 (QUPv3 SE14 GENI HS-UART)
+pub const TLMM_24_VA: usize = 0x0c03_4000; // PA 0x0f11_8000 (pins 24..27: CTS, RTS, TX, RX)
+pub const BT_HCI_VA: usize = 0x0b04_0000; // 2 shared HCI1 pages with services/bluetooth (0x0944_0000)
 
 // 2 MiB-aligned large windows mapped into RADIO.
 pub const BAR_VA: usize = 0x0c20_0000; // PA 0x6040_0000 (2 MiB, WCN7850 BAR0)
 pub const FW_STAGE_VA: usize = 0x0c40_0000; // PA 0xb220_0000 (8 MiB RO, shared with STORAGE)
-pub const DMA_VA: usize = 0x0d40_0000; // PA 0xb000_0000 (32 MiB RW, cacheable + dc civac)
+pub const DMA_VA: usize = 0x0d40_0000; // PA 0xb000_0000 (32 MiB RW, uncached DEVICE_nGnRnE)
 
 // Physical addresses visible to WCN7850 (SMMU CB=40 identity-maps 0xb000_0000..0xb200_0000).
 pub const DMA_PA: u64 = 0xb000_0000;
 pub const DMA_BYTES: usize = 0x0200_0000; // 32 MiB
 pub const FW_STAGE_MAGIC: u32 = 0x3157_4657; // "WFW1"
 pub const WLAN_DIAG_MAGIC: u32 = 0x344e_4c57; // "WLN4"
+pub const BT_DIAG_MAGIC: u32 = 0x3654_4257; // "WBT6"
 
 // Shared DMA sub-region offsets from DMA_PA / DMA_VA.
 pub const OFF_CTX: usize = 0x0000_0000;
@@ -139,51 +146,148 @@ pub fn civac(va: usize, len: usize) {
 
 #[cfg(target_os = "none")]
 pub fn dma_zero(off: usize, len: usize) {
-    let va = dma_va(off);
-    unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };
-    civac(va, len);
+    let mut cur = dma_va(off);
+    let end = cur + len;
+    unsafe {
+        while cur < end && (cur & 7) != 0 {
+            if (cur & 3) == 0 && cur + 4 <= end {
+                write_volatile(cur as *mut u32, 0);
+                cur += 4;
+            } else {
+                write_volatile(cur as *mut u8, 0);
+                cur += 1;
+            }
+        }
+        while cur + 8 <= end {
+            write_volatile(cur as *mut u64, 0);
+            cur += 8;
+        }
+        while cur + 4 <= end {
+            write_volatile(cur as *mut u32, 0);
+            cur += 4;
+        }
+        while cur < end {
+            write_volatile(cur as *mut u8, 0);
+            cur += 1;
+        }
+    }
+    dsb();
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_write(off: usize, src: &[u8]) {
-    let va = dma_va(off);
-    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), va as *mut u8, src.len()) };
-    civac(va, src.len());
+    let mut cur = dma_va(off);
+    let mut i = 0usize;
+    let n = src.len();
+    unsafe {
+        while i < n && (cur & 7) != 0 {
+            if (cur & 3) == 0 && i + 4 <= n {
+                let v = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+                write_volatile(cur as *mut u32, v);
+                cur += 4;
+                i += 4;
+            } else {
+                write_volatile(cur as *mut u8, src[i]);
+                cur += 1;
+                i += 1;
+            }
+        }
+        while i + 8 <= n {
+            let v = u64::from_le_bytes([
+                src[i], src[i + 1], src[i + 2], src[i + 3],
+                src[i + 4], src[i + 5], src[i + 6], src[i + 7],
+            ]);
+            write_volatile(cur as *mut u64, v);
+            cur += 8;
+            i += 8;
+        }
+        while i + 4 <= n {
+            let v = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+            write_volatile(cur as *mut u32, v);
+            cur += 4;
+            i += 4;
+        }
+        while i < n {
+            write_volatile(cur as *mut u8, src[i]);
+            cur += 1;
+            i += 1;
+        }
+    }
+    dsb();
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_read(off: usize, dst: &mut [u8]) {
-    let va = dma_va(off);
-    civac(va, dst.len());
-    unsafe { core::ptr::copy_nonoverlapping(va as *const u8, dst.as_mut_ptr(), dst.len()) };
+    dsb();
+    let mut cur = dma_va(off);
+    let mut i = 0usize;
+    let n = dst.len();
+    unsafe {
+        while i < n && (cur & 7) != 0 {
+            if (cur & 3) == 0 && i + 4 <= n {
+                let b = read_volatile(cur as *const u32).to_le_bytes();
+                dst[i..i + 4].copy_from_slice(&b);
+                cur += 4;
+                i += 4;
+            } else {
+                dst[i] = read_volatile(cur as *const u8);
+                cur += 1;
+                i += 1;
+            }
+        }
+        while i + 8 <= n {
+            let b = read_volatile(cur as *const u64).to_le_bytes();
+            dst[i..i + 8].copy_from_slice(&b);
+            cur += 8;
+            i += 8;
+        }
+        while i + 4 <= n {
+            let b = read_volatile(cur as *const u32).to_le_bytes();
+            dst[i..i + 4].copy_from_slice(&b);
+            cur += 4;
+            i += 4;
+        }
+        while i < n {
+            dst[i] = read_volatile(cur as *const u8);
+            cur += 1;
+            i += 1;
+        }
+    }
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_rd32(off: usize) -> u32 {
-    let va = dma_va(off);
-    civac(va, 4);
-    rd32(va)
+    dsb();
+    rd32(dma_va(off))
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_wr32(off: usize, v: u32) {
-    let va = dma_va(off);
-    wr32(va, v);
-    civac(va, 4);
+    wr32(dma_va(off), v);
+    dsb();
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_rd64(off: usize) -> u64 {
+    dsb();
     let va = dma_va(off);
-    civac(va, 8);
-    unsafe { read_volatile(va as *const u64) }
+    if (va & 7) == 0 {
+        unsafe { read_volatile(va as *const u64) }
+    } else {
+        (rd32(va) as u64) | ((rd32(va + 4) as u64) << 32)
+    }
 }
 
 #[cfg(target_os = "none")]
 pub fn dma_wr64(off: usize, v: u64) {
     let va = dma_va(off);
-    unsafe { write_volatile(va as *mut u64, v) };
-    civac(va, 8);
+    if (va & 7) == 0 {
+        unsafe { write_volatile(va as *mut u64, v) };
+    } else {
+        wr32(va, v as u32);
+        wr32(va + 4, (v >> 32) as u32);
+    }
+    dsb();
 }
 
 #[cfg(target_os = "none")]

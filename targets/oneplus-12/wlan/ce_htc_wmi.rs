@@ -13,7 +13,7 @@ pub const HTT_RX_PAYLOAD: u16 = 400;
 pub const WMI_INIT_CMDID: u32 = 0x0001;
 pub const WMI_START_SCAN_CMDID: u32 = 0x3001;
 pub const WMI_SCAN_CHAN_LIST_CMDID: u32 = 0x3003;
-pub const WMI_PDEV_SET_PARAM_CMDID: u32 = 0x401e;
+pub const WMI_PDEV_SET_HW_MODE_CMDID: u32 = 0x401e;
 pub const WMI_VDEV_CREATE_CMDID: u32 = 0x5001;
 pub const WMI_VDEV_START_CMDID: u32 = 0x5003;
 pub const WMI_VDEV_UP_CMDID: u32 = 0x5005;
@@ -29,6 +29,8 @@ pub const WMI_SERVICE_READY_EVENTID: u32 = 0x0001;
 pub const WMI_READY_EVENTID: u32 = 0x0002;
 pub const WMI_SCAN_EVENTID: u32 = 0x3001;
 pub const WMI_SERVICE_READY_EXT_EVENTID: u32 = 0x4009;
+pub const WMI_PDEV_SET_HW_MODE_RESP_EVENTID: u32 = 0x4010;
+pub const WMI_PDEV_HW_MODE_TRANSITION_EVENTID: u32 = 0x4011;
 pub const WMI_MGMT_RX_EVENTID: u32 = 0x7001;
 
 pub const MAX_APS: usize = 64;
@@ -115,6 +117,33 @@ pub fn wmi_tlv_find(body: &[u8], want_tag: u16) -> Option<&[u8]> {
         at += 4 + len;
     }
     None
+}
+
+/// Parse HTC credit update records (`HTC_RECORD_CREDITS = 1`) from a frame trailer.
+/// Supports both standard 4-byte ath12k entries `(ep, credits, pad, pad)` and
+/// compact 2-byte entries `(ep, credits)` while guarding against truncated records.
+pub fn parse_htc_credits(mut trailer: &[u8], want_ep: u8) -> u32 {
+    if want_ep == 0 {
+        return 0;
+    }
+    let mut added = 0u32;
+    while trailer.len() >= 4 && trailer[1] != 0 {
+        let rec_len = trailer[1] as usize;
+        if 4 + rec_len > trailer.len() {
+            break;
+        }
+        if trailer[0] == 1 {
+            let mut k = 0usize;
+            while k + 2 <= rec_len {
+                if trailer[4 + k] == want_ep {
+                    added = added.wrapping_add(u32::from(trailer[4 + k + 1]));
+                }
+                k += 4;
+            }
+        }
+        trailer = &trailer[4 + rec_len..];
+    }
+    added
 }
 
 /// Parse an 802.11 Beacon / Probe Response frame into SSID, RSN (WPA2/3) flag, and BSSID.
@@ -302,7 +331,10 @@ mod rt {
         htt_ep: u8,
         wmi_ep: u8,
         htt_ver: u32,
+        total: u32,
         credits: u32,
+        credits_returned: u32,
+        wmi_cmd_seq: u32,
         unit: u32,
         pub mac: [u8; 6],
         pub chains: u32,
@@ -311,6 +343,7 @@ mod rt {
         got_evt: bool,
         evt_id: u32,
         evt_len: usize,
+        evt_trace_cnt: u32,
         got_htt: bool,
         htt_ans: u32,
         scan_done: bool,
@@ -331,7 +364,10 @@ mod rt {
                 htt_ep: 0,
                 wmi_ep: 0,
                 htt_ver: 0,
+                total: 0,
                 credits: 0,
+                credits_returned: 0,
+                wmi_cmd_seq: 0,
                 unit: 0,
                 mac: [0x02, 0x56, 0x4f, 0x53, 0x00, 0x01],
                 chains: 3,
@@ -340,6 +376,7 @@ mod rt {
                 got_evt: false,
                 evt_id: 0,
                 evt_len: 0,
+                evt_trace_cnt: 0,
                 got_htt: false,
                 htt_ans: 0,
                 scan_done: false,
@@ -446,7 +483,7 @@ mod rt {
             let rx = unsafe { &mut *core::ptr::addr_of_mut!(CE_FRAME_BUF) };
             for &n in &[1usize, 2] {
                 let now = (dma_rd32(OFF_CE_MEM + 4 * (32 + n)) / 4) as usize;
-                while self.tail[n] != now {
+                if self.tail[n] != now {
                     let i = self.tail[n];
                     let size = (dma_rd32(self.at_off[n] + 0x800 + 16 * i) >> 16) as usize;
                     if size == 0 || size > CE_SIZE {
@@ -480,23 +517,13 @@ mod rt {
             }
             let mut body = &p[8..8 + size];
             if flags & 2 != 0 && tail_len <= body.len() {
-                let mut t = &body[body.len() - tail_len..];
+                let trailer = &body[body.len() - tail_len..];
                 body = &body[..body.len() - tail_len];
-                while t.len() >= 4 && t[1] != 0 {
-                    let rec_len = t[1] as usize;
-                    if 4 + rec_len > t.len() {
-                        break;
-                    }
-                    if t[0] == 1 {
-                        let mut k = 0usize;
-                        while k + 4 <= rec_len {
-                            if t[4 + k] == self.wmi_ep && self.wmi_ep != 0 {
-                                self.credits += u32::from(t[4 + k + 1]);
-                            }
-                            k += 4;
-                        }
-                    }
-                    t = &t[4 + rec_len..];
+                let added = parse_htc_credits(trailer, self.wmi_ep);
+                if added != 0 {
+                    self.credits = self.credits.wrapping_add(added);
+                    self.credits_returned = self.credits_returned.wrapping_add(added);
+                    diag(112, self.credits_returned);
                 }
             }
             if body.is_empty() {
@@ -532,6 +559,12 @@ mod rt {
                     self.record_beacon(payload);
                 } else {
                     diag(100, id);
+                    let idx = self.evt_trace_cnt as usize;
+                    if idx < 16 {
+                        diag(256 + idx, id);
+                    }
+                    self.evt_trace_cnt = self.evt_trace_cnt.wrapping_add(1);
+                    diag(119, self.evt_trace_cnt);
                     let take = payload.len().min(2048);
                     unsafe {
                         WMI_EVT_BUF[..take].copy_from_slice(&payload[..take]);
@@ -640,13 +673,52 @@ mod rt {
             Ok(ep)
         }
 
+        fn poll_ms(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, ms: u64) -> Result<(), u32> {
+            let t0 = counter();
+            let span = freq() * ms / 1000;
+            loop {
+                self.ce_poll(qmi, mhi)?;
+                if counter().wrapping_sub(t0) >= span {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn ce_wait_drain(&self, n: usize, ms: u64) {
+            let want = (4 * self.head[n]) as u32;
+            let t0 = counter();
+            let span = freq() * ms / 1000;
+            while dma_rd32(OFF_CE_MEM + 4 * n) != want && counter().wrapping_sub(t0) < span {}
+        }
+
+        fn drain_credits(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, want: u32, ms: u64) -> Result<(), u32> {
+            let t0 = counter();
+            let span = freq() * ms / 1000;
+            while self.credits < want && counter().wrapping_sub(t0) < span {
+                self.ce_poll(qmi, mhi)?;
+            }
+            Ok(())
+        }
+
         fn wmi_cmd(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, data: &[u8]) -> Result<(), u32> {
             let need = ((data.len() + 8) + self.unit as usize - 1) / self.unit.max(1) as usize;
+            self.wmi_cmd_seq = self.wmi_cmd_seq.wrapping_add(1);
+            diag(109, self.wmi_cmd_seq);
+            diag(108, (self.credits << 16) | (need as u32 & 0xffff));
             let t0 = counter();
             let timeout = freq() * 5;
             while (self.credits as usize) < need {
                 self.ce_poll(qmi, mhi)?;
+                if mhi.ee() == 3 {
+                    diag(108, (self.credits << 16) | (need as u32 & 0xffff));
+                    diag(110, dma_rd32(OFF_CE_MEM + 12));
+                    diag(111, dma_rd32(OFF_CE_MEM + 4 * 34));
+                    return Err(0x433);
+                }
                 if counter().wrapping_sub(t0) > timeout {
+                    diag(108, (self.credits << 16) | (need as u32 & 0xffff));
+                    diag(110, dma_rd32(OFF_CE_MEM + 12));
+                    diag(111, dma_rd32(OFF_CE_MEM + 4 * 34));
                     return Err(0x430);
                 }
             }
@@ -708,10 +780,14 @@ mod rt {
                 return Err(0x414);
             }
             let total = a >> 16;
+            self.total = total;
             self.unit = sz & 0xffff;
             self.htt_ep = self.htc_connect(qmi, mhi, 0x300, 4, 1 << 3)?;
             self.wmi_ep = self.htc_connect(qmi, mhi, 0x100, 3, total << 8)?;
             self.credits = total;
+            diag(104, total);
+            diag(105, self.unit);
+            diag(106, u32::from(self.wmi_ep) | (u32::from(self.htt_ep) << 8));
             let done = [5u32, 0, 0];
             let mut db = [0u8; 12];
             for (i, &w) in done.iter().enumerate() {
@@ -768,10 +844,35 @@ mod rt {
                     }
                 }
             }
-            let mut wb = WmiBuilder::new(cmd, WMI_PDEV_SET_PARAM_CMDID);
+            let mut wb = WmiBuilder::new(cmd, WMI_PDEV_SET_HW_MODE_CMDID);
             wb.tlv_words(0x203, &[0, 1, 0]);
             let wn = wb.finish();
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
+
+            let t_hw = counter();
+            let hlen = self.wait_evt(qmi, mhi, WMI_PDEV_SET_HW_MODE_RESP_EVENTID, 5)?;
+            let hw_ms = {
+                let f = freq();
+                if f > 0 { ((counter().wrapping_sub(t_hw)) * 1000 / f) as u32 } else { 0 }
+            };
+            diag(117, hw_ms);
+            unsafe {
+                for w in 0..4 {
+                    if 4 * (w + 1) <= hlen {
+                        let val = u32::from_le_bytes([
+                            WMI_EVT_BUF[4 * w], WMI_EVT_BUF[4 * w + 1],
+                            WMI_EVT_BUF[4 * w + 2], WMI_EVT_BUF[4 * w + 3],
+                        ]);
+                        diag(113 + w, val);
+                    }
+                }
+            }
+            self.drain_credits(qmi, mhi, self.total, 500)?;
+            self.poll_ms(qmi, mhi, 250)?;
+            diag(118, mhi.ee());
+            if mhi.ee() == 3 {
+                return Err(0x454);
+            }
 
             // HTT version & 4 RX rings
             self.got_htt = false;
@@ -787,13 +888,14 @@ mod rt {
             self.htt_ver = self.htt_ans;
             diag(5, self.htt_ver);
 
-            // Zero HTT RX rings + RX buffers before posting!
+            // Zero HTT RX rings + RX buffers + pointers before posting!
             dma_zero(OFF_HTT_RINGS, 0x4_0000);
             dma_zero(OFF_HTT_BUFS, 512 * 2048);
             for i in 0..512usize {
                 dma_wr32(OFF_HTT_RINGS + 16 * i, dma_pa(OFF_HTT_BUFS + 2048 * i) as u32);
                 dma_wr32(OFF_HTT_RINGS + 16 * i + 4, (6 << 8) | (((i + 1) as u32) << 12));
             }
+            dma_zero(OFF_HTT_PTRS, 64);
             dma_wr32(OFF_HTT_PTRS, 4 * 511);
             let rings = [
                 (5u32, 2u32, 0u32, OFF_HTT_RINGS, 512u32, 4u32),
@@ -821,6 +923,9 @@ mod rt {
                     h[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
                 }
                 self.htc_frame(self.htt_ep, &h, 0)?;
+                self.ce_wait_drain(4, 200);
+                delay_ms(10);
+                self.ce_poll(qmi, mhi)?;
             }
             for pdev in 1u32..=2 {
                 let words = [
@@ -837,12 +942,22 @@ mod rt {
                     h[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
                 }
                 self.htc_frame(self.htt_ep, &h, 0)?;
+                self.ce_wait_drain(4, 200);
+                delay_ms(10);
+                self.ce_poll(qmi, mhi)?;
+            }
+            self.drain_credits(qmi, mhi, self.total, 300)?;
+            self.poll_ms(qmi, mhi, 200)?;
+            diag(95, mhi.ee());
+            if mhi.ee() == 3 {
+                return Err(0x455);
             }
             Ok(self.htt_ver)
         }
 
         /// Start passive 2.4 + 5 GHz scan and collect beacons into `AP_TABLE`.
         pub fn scan(&mut self, qmi: &mut Qmi, mhi: &mut Mhi, secs: u64) -> Result<(usize, u32), u32> {
+            diag(107, self.credits);
             let cmd = unsafe { &mut *core::ptr::addr_of_mut!(WMI_CMD_BUF) };
             let n_ant = self.chains.count_ones().max(1);
             let mac_lo = u32::from_le_bytes([self.mac[0], self.mac[1], self.mac[2], self.mac[3]]);
@@ -859,10 +974,17 @@ mod rt {
             wb.tlv_words(0x56, &[0, 2, 0, mac_lo, mac_hi, 2, 0, 0, 0, 0, 0xff]);
             wb.tlv(0x12, &bands);
             let wn = wb.finish();
+            diag(304, self.chains);
+            diag(305, dma_rd32(OFF_CE_MEM + 12));
+            diag(306, dma_rd32(OFF_CE_MEM + 16));
+            diag(307, rd32(BAR_VA + 0x48));
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
-            delay_ms(50);
-            let _ = self.ce_poll(qmi, mhi);
+            self.drain_credits(qmi, mhi, self.total, 500)?;
+            self.poll_ms(qmi, mhi, 50)?;
             diag(96, mhi.ee());
+            if mhi.ee() == 3 {
+                return Err(0x434);
+            }
 
             const NCH: usize = 38;
             let mut chans = [0u32; NCH];
@@ -886,9 +1008,12 @@ mod rt {
             wb.tlv(0x12, ch_tlvs);
             let wn = wb.finish();
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
-            delay_ms(50);
-            let _ = self.ce_poll(qmi, mhi);
+            self.drain_credits(qmi, mhi, self.total, 500)?;
+            self.poll_ms(qmi, mhi, 50)?;
             diag(97, mhi.ee());
+            if mhi.ee() == 3 {
+                return Err(0x435);
+            }
 
             let mut head = [0u32; 39];
             let h0 = [
@@ -907,9 +1032,12 @@ mod rt {
             let wn = wb.finish();
             self.scan_done = false;
             self.wmi_cmd(qmi, mhi, &cmd[..wn])?;
-            delay_ms(50);
-            let _ = self.ce_poll(qmi, mhi);
+            self.drain_credits(qmi, mhi, self.total, 500)?;
+            self.poll_ms(qmi, mhi, 50)?;
             diag(98, mhi.ee());
+            if mhi.ee() == 3 {
+                return Err(0x436);
+            }
             diag(99, self.credits);
 
             let t0 = counter();
