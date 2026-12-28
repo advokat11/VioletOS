@@ -199,7 +199,7 @@ enum AppDirectory {
                   let assets = release["assets"] as? [[String: Any]] else { continue }
             for asset in assets {
                 guard let name = asset["name"] as? String, let rawURL = asset["browser_download_url"] as? String,
-                      let size = asset["size"] as? Int, size > 0, size <= 32 * 1024 * 1024,
+                      let size = asset["size"] as? Int, size > 0,
                       let url = URL(string: rawURL), url.scheme == "https", url.host == "github.com",
                       url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
                       url.path.hasPrefix("/" + app.repo + "/releases/download/") else { continue }
@@ -214,7 +214,7 @@ enum AppDirectory {
 
     static func isCompatibleRelease(_ release: DirectoryRelease, repo: String, package: String, forInstalledMod: Bool = false) -> Bool {
         let url = release.url
-        guard ["aarch64", "python"].contains(release.architecture), release.size > 0, release.size <= 32 * 1024 * 1024,
+        guard ["aarch64", "python"].contains(release.architecture), release.size > 0,
               normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               url.lastPathComponent == release.name,
@@ -364,7 +364,7 @@ struct DirectorySelection: Codable {
     }
     static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
-        entries.compactMap { entry in
+        let featured: [DirectoryApp] = entries.compactMap { entry in
             if builtIns != nil && Self.systemPackages.contains(entry.package) { return nil }
             if entry.owner == "Leanderlorenzo", entry.kind == .games,
                ["madmax", "roadkill"].contains(entry.package) {
@@ -395,6 +395,14 @@ struct DirectorySelection: Codable {
             app.title = entry.title
             app.kind = entry.kind
             return app
+        }
+        // Keep curated names, order and Mac editions. Reserve their package
+        // identities so another publisher cannot claim an existing tile.
+        let reserved = Set(entries.map(\.package) + featured.map(\.package))
+        return featured + apps.filter { app in
+            guard let release = app.release, !reserved.contains(app.package) else { return false }
+            return AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package)
+                && (builtIns == nil || !Self.systemPackages.contains(app.package))
         }
     }
     static func load(beside cache: URL?, bundled: URL? = Bundle.main.url(forResource: "catalog-selection", withExtension: "json")) -> DirectorySelection? {

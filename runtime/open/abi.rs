@@ -169,6 +169,8 @@ pub const LIFECYCLE_QUIT: i32 = 3;
 pub const LIFECYCLE_LOW_MEMORY: i32 = 4;
 /// Refresh the installed app list after a successful installation or removal.
 pub const LIFECYCLE_APPS_CHANGED: i32 = 5;
+/// The shared Faceplate appearance changed. Value 6 is Home's landing event.
+pub const LIFECYCLE_CONFIG_CHANGED: i32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,7 +186,9 @@ pub struct InputEvent {
 // ---------- /dev/violet/sys ----------
 //
 // Line-oriented text control socket/file for system queries and actions:
-//   write "status\n"        -> read "battery_mv=4120 wifi=up volume=10 headphones=0\n"
+//   write "status\n"        -> read "battery=82 volume=10 headphones=0 ...\n"
+// Only visible, uncovered Settings on the unlocked phone gets optional
+// battery_mv (cell voltage) and battery_ma (signed net current, positive in).
 //   write "volume 12\n"     -> sets hardware volume 0..15
 //   write "launch /apps/music/main.py\n" -> opens another app
 //   write "wakelock 1\n"    -> keeps CPU awake while streaming in background

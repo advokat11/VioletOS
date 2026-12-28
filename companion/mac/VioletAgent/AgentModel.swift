@@ -826,12 +826,14 @@ final class AgentModel: ObservableObject {
         let storedSha256: String
         let origin: HandsetInstallOrigin?
         let artifactSHA256: String
+        /// The host packaged this artifact, including its manifest, into these exact bytes.
+        let fullBundleSHA256: String?
         let done: ([String: Any]) -> Void
 
         func entry(name: String) -> UnconfirmedAppInstallTracker.Entry? {
             guard let phoneKey, !["python", "violetfont"].contains(name) else { return nil }
             return .init(request: request, phoneKey: phoneKey, name: name, title: title, bytes: bytes,
-                         storedSize: storedSize, storedSha256: storedSha256, origin: origin, artifactSHA256: artifactSHA256)
+                         storedSize: storedSize, storedSha256: storedSha256, origin: origin, artifactSHA256: artifactSHA256, fullBundleSHA256: fullBundleSHA256)
         }
     }
     private var installs: [String: InFlightInstall] = [:]
@@ -2471,7 +2473,9 @@ final class AgentModel: ObservableObject {
                     if tool != "emulator_apps_launch" { args["title"] = edit.title }
                     if tool == "emulator_apps_build" {
                         args["workspacePath"] = edit.folder.path
-                        args["language"] = edit.language
+                        if AppLanguagePolicy.Language(rawValue: edit.language) != nil {
+                            args["language"] = edit.language
+                        }
                         self.building?.historyOutputs[edit.package] = nil
                     } else if tool == "emulator_apps_install" {
                         guard let output = self.building?.historyOutputs[edit.package],
@@ -5767,7 +5771,7 @@ final class AgentModel: ObservableObject {
                         workspace: AgentIsolation.macBuildsDirectory(support: self.host.support), gitExecutable: BuildCardHistory.bundledGit())
                     Task.detached(priority: .utility) {
                         do {
-                            if try !history.recordPromotedInstall(buildID: promotedBuild, digest: previewDraft.sha256, device: installPeer) {
+                            if try !history.recordPromotedInstall(buildID: promotedBuild, digest: previewDraft.sha256, device: installPeer, artifact: data) {
                                 self.log("Installed \(name), retaining local edits in the phone workspace.")
                             }
                         } catch { self.log("Installed \(name), but could not update phone source history: \(error.localizedDescription)") }
@@ -5806,7 +5810,7 @@ final class AgentModel: ObservableObject {
                 return done(false, "The selected phone changed before installation.")
             }
             self.send(name: name, title: title, data: data, timeout: 90, request: delivery, origin: origin, draft: previewDraft,
-                      verifiedDeviceBuild: deviceProof) { ok, error in
+                      verifiedDeviceBuild: deviceProof, bundleProgram: true) { ok, error in
                 finish(ok, ok && afterRestart ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
             }
         }
@@ -5970,23 +5974,37 @@ final class AgentModel: ObservableObject {
     /// `request`: the delivery it belongs to, which the phone's answer names.
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil,
                       origin: HandsetInstallOrigin? = nil, draft: PromotionService.AppInstallConfirmation? = nil,
-                      verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil,
+                      verifiedDeviceBuild: AppBundleDelivery.VerifiedDeviceBuild? = nil, bundleProgram: Bool = false,
                       _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let peerKey = phone?.key
         if let origin, origin.phoneKey != peerKey || origin.name != name {
             return done(false, "The destination changed before the install started.")
         }
-        guard let mounted = UnconfirmedAppInstallTracker.twinProgramBytes(raw: data) else {
+        let transferData: Data
+        let transferProof: AppBundleDelivery.VerifiedDeviceBuild?
+        do {
+            if bundleProgram, !data.starts(with: AppBundleDelivery.magic) {
+                _ = try AppBuildDeployPipeline.validateProgram(data, name: name, sourceDir: nil,
+                                                               expectedArch: phoneArch, isEmulator: false)
+                let packaged = try AppBundleDelivery.packageProgram(data, package: name, architecture: phoneArch ?? "aarch64")
+                transferData = packaged.archive
+                transferProof = packaged.proof
+            } else {
+                transferData = data
+                transferProof = verifiedDeviceBuild
+            }
+        } catch { return done(false, error.localizedDescription) }
+        guard let mounted = UnconfirmedAppInstallTracker.twinProgramBytes(raw: transferData) else {
             return done(false, "The app has a damaged manifest.")
         }
         let request = delivery ?? origin?.request ?? UUID()
         let bundle: AppBundleDelivery.Stream?
-        if data.starts(with: AppBundleDelivery.magic) {
+        if transferData.starts(with: AppBundleDelivery.magic) {
             guard peerKey != nil, online else { return done(false, "Violet phone is offline.") }
             do {
-                bundle = try AppBundleDelivery.plan(data, package: name, supportsStreaming: phoneSupportsAppBundleStream,
-                                                    proof: try verifiedDeviceBuild ?? verifiedDeviceBundle(name: name, data: data), piece: Self.bulkPiece)
+                bundle = try AppBundleDelivery.plan(transferData, package: name, supportsStreaming: phoneSupportsAppBundleStream,
+                                                    proof: try transferProof ?? verifiedDeviceBundle(name: name, data: transferData), piece: Self.bulkPiece)
             } catch { return done(false, error.localizedDescription) }
         } else { bundle = nil }
         if let peerKey { unconfirmedInstalls.invalidate(phoneKey: peerKey, name: name) }
@@ -5994,15 +6012,15 @@ final class AgentModel: ObservableObject {
         pendingDrafts[request] = draft
         let artifactSHA256 = sha256(data).hex
         // (the bytes a published app's blob holds too)
-        let (wire, deflated) = bundle == nil ? BlobStore.appWire(data) : (wire: data, deflated: false)
+        let (wire, deflated) = bundle == nil ? BlobStore.appWire(transferData) : (wire: transferData, deflated: false)
         let storedSha256 = sha256(mounted).hex
         // Bulk, in pieces of a dozen fragments: Violet's speech, stops and
         // replies go between them instead of waiting for the whole app.
         if let bundle, let peerKey {
             bundleTransfers[name] = .init(name: name, request: request, phone: peerKey, stream: bundle)
         }
-        link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,
-                   "encoding": bundle != nil ? "vbdl1" : (deflated ? "deflate" : "none"), "sha256": artifactSHA256], bulk: true)
+        link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": transferData.count,
+                   "encoding": bundle != nil ? "vbdl1" : (deflated ? "deflate" : "none"), "sha256": sha256(transferData).hex], bulk: true)
         var offset = bundle == nil ? 0 : wire.count
         while offset < wire.count {
             var body = Data()
@@ -6017,6 +6035,7 @@ final class AgentModel: ObservableObject {
             request: request, phoneKey: peerKey, title: title, bytes: data.count,
             storedSize: UInt64(mounted.count), storedSha256: storedSha256,
             origin: origin, artifactSHA256: artifactSHA256,
+            fullBundleSHA256: bundleProgram && bundle != nil ? storedSha256 : nil,
             done: { o in
                 let ok = o["ok"] as? Bool ?? false
                 done(ok, ok && o["restart"] as? Bool == true ? "after-restart" : o["error"] as? String ?? "unknown error")
@@ -6670,9 +6689,10 @@ extension AgentModel {
             guard item.kind == .app, item.state == .promoted, item.targetPhoneKey == peer, item.targetName == package,
                   let path = item.artifactPath, let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return false }
             guard let mounted = BuildCardSource.twinProgramBytes(raw: data) else { return false }
-            return VoiceAppEdit.hash(mounted) == digest
+            return VoiceAppEdit.hash(mounted) == digest ||
+                (try? EmulatorVBDL1.packSingleApp(name: package, binaryData: data)).map { VoiceAppEdit.hash($0) == digest } == true
         }
-        let source: BuildCardHistory.NativeSource
+        let source: VoiceAppEdit.Source
         if let project = try voiceChecked(.project, turn: request.turn, operation: {
             try history.installedVoiceProject(package: package, phone: peer, digest: digest ?? "", confirmedPromotion: confirmed)
         }) {
@@ -6688,16 +6708,16 @@ extension AgentModel {
             guard installed.checkpoint == project.currentCheckpoint else {
                 voiceDiagnostic(.source, .checkpointMismatch, turn: request.turn); throw BuildCardHistory.Failure.changedSource
             }
-            source = installed
+            source = VoiceAppEdit.Source(installed)
         } else {
             voiceDiagnostic(.project, .unregistered, turn: request.turn)
             source = try await prepareVoiceMod(app: app, digest: digest, base: manifest.baseCommit, peer: peer,
                                               build: build.id, root: root, history: history, turn: request.turn)
         }
-        var target = VoiceAppEdit.Target(peer: peer, project: source.project.id, package: source.project.packageName,
-            folder: source.workspace, language: source.project.language.rawValue, title: source.project.title,
+        var target = VoiceAppEdit.Target(peer: peer, project: source.project, package: source.package,
+            folder: source.folder, language: source.language, title: source.title,
             original: package, originalDigest: digest, base: manifest.baseCommit,
-            phoneOnly: source.primaryPath.hasSuffix("/tools/vulkan/dead-west/app.c"))
+            phoneOnly: source.phoneOnly)
         if target.package != package {
             let destinations = manifest.apps.filter { $0.safeAppName == target.package }
             let live = phoneApps.filter { $0.name == target.package }
@@ -6711,7 +6731,7 @@ extension AgentModel {
     }
 
     @MainActor private func prepareVoiceMod(app: PhoneApp, digest: String?, base: String, peer: String,
-                                          build: UUID, root: URL, history: BuildCardHistory, turn: Int?) async throws -> BuildCardHistory.NativeSource {
+                                          build: UUID, root: URL, history: BuildCardHistory, turn: Int?) async throws -> VoiceAppEdit.Source {
         guard let chatID = MacChat.shared.chatID, let chat = host.chatStore.folder(of: chatID) else {
             throw BuildCardHistory.Failure.missingSource
         }
@@ -6724,8 +6744,12 @@ extension AgentModel {
                       current.project.creation == .fork, current.project.packageName != app.name else {
                     throw BuildCardHistory.Failure.changedSource
                 }
-                return current
+                return VoiceAppEdit.Source(current)
             }
+            let pending = try history.pendingModCandidates(original: app.name, sourceDigest: digest,
+                                                           chatScratch: folders.scratch)
+            guard pending.count <= 1 else { throw ModSourceIdentity.Failure.ambiguousFork }
+            if let source = pending.first { return VoiceAppEdit.Source(source) }
         }
         let fm = FileManager.default
         let temporary = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -6780,18 +6804,30 @@ extension AgentModel {
               phone?.key == peer, host.physicalPhone?.key == peer,
               !phoneApps.contains(where: { $0.name == mod.id }) else { throw BuildCardHistory.Failure.staleBuild }
         let newID = mod.id
-        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source) { leaf, title in
-            try history.registerMod(workspace: folder, leaf: leaf, package: newID, original: app.name, title: title,
+        mod.prepare(support: host.support, checkout: host.repo, privateWorkspace: folder, fetched: source,
+                    prepareFork: { leaf, title, requiresPreparation in
+            try history.prepareMod(workspace: folder, leaf: leaf, package: newID, original: app.name, title: title,
                 origin: .init(attribution: catalog.maker, repository: catalog.builtIn ? nil : catalog.repo,
-                              release: verifiedSource?.release, sourceRevision: catalog.builtIn ? base : verifiedSource?.revision), parentWorkspace: nil)
+                              release: verifiedSource?.release, sourceRevision: catalog.builtIn ? base : verifiedSource?.revision), parentWorkspace: nil,
+                requiresPreparation: requiresPreparation)
+        })
+        guard mod.privateSource != nil else {
+            voiceDiagnostic(.export, .missing, turn: turn)
+            throw BuildCardHistory.Failure.missingSource
         }
-        guard mod.privateSource != nil, let clone = try voiceChecked(.export, turn: turn, operation: {
+        if let pending = try history.pendingMod(identity: newID, chatScratch: folders.scratch) {
+            guard pending.original == app.name, pending.package == newID, pending.package != app.name else {
+                throw BuildCardHistory.Failure.changedSource
+            }
+            return VoiceAppEdit.Source(pending)
+        }
+        guard let clone = try voiceChecked(.export, turn: turn, operation: {
             try history.nativeSource(identity: newID, editableRoot: root, chatScratch: folders.scratch)
         }),
               clone.project.creation == .fork, clone.project.packageName == newID, newID != app.name else {
             voiceDiagnostic(.export, .missing, turn: turn)
             throw BuildCardHistory.Failure.missingSource
         }
-        return clone
+        return VoiceAppEdit.Source(clone)
     }
 }

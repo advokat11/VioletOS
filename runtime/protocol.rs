@@ -138,6 +138,26 @@ pub const RADIO_CANCEL: u32 = 0x40e1;
 pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
+
+impl Message {
+    /// GET POWER, selector 0. A gauge providing percentage and millivolts
+    /// may also report signed mA (positive into the cell). Older replies
+    /// have a zero tail, so the presence byte is separate from the reading.
+    pub fn with_battery_current(mut self, ma: Option<i32>) -> Self {
+        self.tail[..4].copy_from_slice(&ma.unwrap_or_default().to_le_bytes());
+        self.tail[4] = ma.is_some() as u8;
+        self
+    }
+    pub fn battery_current(&self) -> Option<i32> {
+        if self.op != OK || self.value > 100 || !(2500..=5000).contains(&self.arg) || self.tail[4] != 1 {
+            return None;
+        }
+        let ma = i32::from_le_bytes([self.tail[0], self.tail[1], self.tail[2], self.tail[3]]);
+        // CW2217B, 5 mOhm sense resistor, 0.32 mA per signed 16-bit count.
+        (-10_485..=10_485).contains(&ma).then_some(ma)
+    }
+}
+
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
 // GET POWER_INFO: thermal level, flags and governor state. GET POWER_LOCKS|index:
 // a held wake lock, or with arg 1 an owner's accounting. EXECUTE
@@ -773,9 +793,11 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+/// An fp.rev commit is waiting for Display to apply the associated band settings.
+pub const SYNC_CONFIG_CHANGED: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
-/// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).
+/// bits 6 and 8..=31 (bits 0..=5 and 7 are other SYNC flags).
 pub const fn sync_ground_bits(ground: u32) -> u32 {
     SYNC_HAS_GROUND | ((ground & 0x00ff_ffff) << 8)
 }
@@ -834,6 +856,8 @@ pub const EV_ALLOW: u32 = 64;
 /// A pending question went away without a user answer (SCREEN_SYNC data[16..20] is its pid).
 /// Leave bits 13–15 available for the typed consent answers in the credential stack.
 pub const EV_PROMPT_GONE: u32 = 1 << 16;
+/// Display has applied this SYNC's appearance. Applications may redraw on their next frame.
+pub const EV_CONFIG_CHANGED: u32 = 1 << 17;
 /// The band was held for a second: go Home.
 pub const EV_HOME: u32 = 128;
 /// Short tap on the left ear of the top band (start when off, stop when on).

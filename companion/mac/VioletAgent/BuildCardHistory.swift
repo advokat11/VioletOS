@@ -41,6 +41,8 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         let artifactSHA256: String
         /// Distinct from the full build/transfer digest when VMF1 metadata is present.
         var twinProgramSHA256: String? = nil
+        /// Deterministic phone packaging of this same compiler output.
+        var phoneBundleSHA256: String? = nil
         let preservedPendingSource: Bool
         var sourceFolderIdentity: String?
         var deviceBuild: DeviceBuild? = nil
@@ -366,7 +368,10 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             metadata: .init(artifactSHA256: artifactHash, toolchain: toolchain, dependencies: dependencies))
         let dirty = try updateCanonicalSource(project: project, buildID: buildID, files: snapshot.files.filter { $0.key != "Cargo.lock" })
         let receipt = Receipt(buildID: buildID, projectID: project.id, package: snapshot.package,
-            checkpoint: revision.commit, artifactSHA256: artifactHash, twinProgramSHA256: twinProgramHash, preservedPendingSource: dirty,
+            checkpoint: revision.commit, artifactSHA256: artifactHash, twinProgramSHA256: twinProgramHash,
+            phoneBundleSHA256: artifactBytes.starts(with: AppBundleDelivery.magic) ? artifactHash :
+                Self.hash(try EmulatorVBDL1.packSingleApp(name: snapshot.package, binaryData: artifactBytes)),
+            preservedPendingSource: dirty,
             sourceFolderIdentity: sourceFolderIdentity)
         let destination = receiptURL(buildID)
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -474,7 +479,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             try requirePrivate(url)
             let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: url))
             guard receipt.projectID == project.id, receipt.package == package, receipt.checkpoint == checkpoint,
-                  (receipt.twinProgramSHA256 ?? receipt.artifactSHA256) == digest, receiptURL(receipt.buildID).lastPathComponent == url.lastPathComponent else { continue }
+                  [(receipt.twinProgramSHA256 ?? receipt.artifactSHA256), receipt.phoneBundleSHA256].contains(digest), receiptURL(receipt.buildID).lastPathComponent == url.lastPathComponent else { continue }
             return project
         }
         throw Failure.staleBuild
@@ -528,23 +533,37 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
     }
 
     /// Called only by an actual installer success, not a build result or sent card.
-    func recordInstalled(buildID: UUID, device: String) throws {
+    func recordInstalled(buildID: UUID, device: String, artifact: Data? = nil) throws {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let file = receiptURL(buildID)
         try requirePrivate(file)
-        let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
+        var receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
         guard receipt.buildID == buildID else { throw Failure.unsafePath }
+        try bindPhoneBundle(&receipt, artifact: artifact, file: file)
         try makeCoordinator().recordInstalled(projectID: receipt.projectID, device: device, packageName: receipt.package,
             checkpoint: receipt.checkpoint, artifactSHA256: receipt.artifactSHA256)
     }
 
+    /// Enrich receipts created before automatic packaging when their exact old
+    /// compiler output is sent again. The original build digest stays intact.
+    private func bindPhoneBundle(_ receipt: inout Receipt, artifact: Data?, file: URL) throws {
+        guard let artifact else { return }
+        guard Self.hash(artifact) == receipt.artifactSHA256 else { throw Failure.staleBuild }
+        let digest = artifact.starts(with: AppBundleDelivery.magic) ? receipt.artifactSHA256 :
+            Self.hash(try EmulatorVBDL1.packSingleApp(name: receipt.package, binaryData: artifact))
+        if receipt.phoneBundleSHA256 != digest {
+            receipt.phoneBundleSHA256 = digest
+            try JSONEncoder().encode(receipt).write(to: file, options: .atomic)
+        }
+    }
+
     /// Only after an exact phone ACK. Keep the installed pointer truthful
     /// even when the phone workspace contains edits we must leave alone.
-    func recordPromotedInstall(buildID: UUID, digest: String, device: String) throws -> Bool {
+    func recordPromotedInstall(buildID: UUID, digest: String, device: String, artifact: Data? = nil) throws -> Bool {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let file = receiptURL(buildID)
         try requirePrivate(file)
-        let receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
+        var receipt = try JSONDecoder().decode(Receipt.self, from: Data(contentsOf: file))
         let coordinator = try makeCoordinator()
         let project = try allocated(buildID, coordinator: coordinator)
         guard !device.isEmpty, !device.contains("/"), device != ".", device != "..",
@@ -552,6 +571,7 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
               receipt.artifactSHA256 == digest, receipt.checkpoint == project.currentCheckpoint else {
             throw Failure.staleBuild
         }
+        try bindPhoneBundle(&receipt, artifact: artifact, file: file)
         let previous = project.installedRevisions[device]
         try coordinator.recordInstalled(projectID: project.id, device: device, packageName: receipt.package,
             checkpoint: receipt.checkpoint, artifactSHA256: digest)
@@ -876,10 +896,152 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         return root
     }
 
+    struct PendingModSource {
+        let id: UUID
+        let package: String
+        let title: String
+        let workspace: URL
+        let original: String
+        var payload: [String: Any] {
+            ["projectID": id.uuidString.lowercased(), "package": package, "title": title,
+             "buildWorkspace": workspace.path, "originalPackage": original, "pendingRegistration": true]
+        }
+    }
+    private struct PendingMod: Codable {
+        let id: UUID
+        let package: String
+        let original: String
+        let title: String
+        let folder: URL
+        let folderIdentity: String
+        let marker: Data
+        let origin: ProjectCatalog.Origin
+        let parentWorkspace: URL?
+        let parentBuildID: UUID?
+        var source: PendingModSource {
+            PendingModSource(id: id, package: package, title: title, workspace: folder, original: original)
+        }
+    }
+
+    /// The host reserves a private mod before it knows how the source builds.
+    /// Neither a model-written marker nor a guessed folder creates this authority.
+    func prepareMod(workspace folder: URL, leaf: URL, package: String, original: String,
+                    title: String, origin: ProjectCatalog.Origin, parentWorkspace: URL?,
+                    parentBuildID: UUID? = nil, requiresPreparation: Bool = false) throws {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        if !requiresPreparation, BuildCardSource.resolved(package: package, in: folder) != nil {
+            try registerMod(workspace: folder, leaf: leaf, package: package, original: original,
+                title: title, origin: origin, parentWorkspace: parentWorkspace, parentBuildID: parentBuildID)
+            return
+        }
+        guard package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil,
+              folder.lastPathComponent == package, original != package, !original.isEmpty,
+              leaf.standardizedFileURL.path.hasPrefix(folder.standardizedFileURL.path + "/") else { throw Failure.unsafePath }
+        let marker = try Self.read(".violet-mod.json", in: leaf, limit: 64 << 10)
+        let record = try JSONDecoder().decode([String: String].self, from: marker)
+        guard record["package"] == package, record["originalPackage"] == original,
+              record["privateDerivative"] == "true", record["title"] == title else { throw Failure.unsafePath }
+        let file = pendingModURL(package)
+        try requirePrivate(file)
+        guard !FileManager.default.fileExists(atPath: file.path),
+              !((try makeCoordinator()).projects.contains(where: { $0.packageName == package })) else { throw Failure.unregisteredWorkspace }
+        let pending = try PendingMod(id: UUID(), package: package, original: original, title: title,
+            folder: folder.standardizedFileURL,
+            folderIdentity: Self.folderIdentity(folder),
+            marker: marker, origin: origin, parentWorkspace: parentWorkspace, parentBuildID: parentBuildID)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(pending).write(to: file, options: .atomic)
+    }
+
+    func pendingMod(identity: String, chatScratch: URL) throws -> PendingModSource? {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        let explicitID = UUID(uuidString: identity)
+        let files: [URL]
+        if explicitID != nil {
+            let folder = privateRoot.appendingPathComponent("pending-mods", isDirectory: true)
+            try requirePrivate(folder)
+            files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        } else {
+            guard identity.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil else { return nil }
+            files = [pendingModURL(identity)]
+        }
+        for file in files where file.pathExtension == "json" {
+            guard let pending = try readPendingMod(file),
+                  explicitID.map({ pending.id == $0 }) ?? (pending.package == identity) else { continue }
+            let expected = chatScratch.appendingPathComponent("projects/" + pending.package).standardizedFileURL
+            guard pending.folder.path == expected.path else { throw Failure.unsafePath }
+            try validatePendingMod(pending)
+            return pending.source
+        }
+        return nil
+    }
+
+    func pendingModCandidates(original: String, sourceDigest: String, chatScratch: URL) throws -> [PendingModSource] {
+        Self.lock.lock(); defer { Self.lock.unlock() }
+        let folder = privateRoot.appendingPathComponent("pending-mods", isDirectory: true)
+        try requirePrivate(folder)
+        var result: [PendingModSource] = []
+        for file in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] where file.pathExtension == "json" {
+            guard let pending = try readPendingMod(file), pending.original == original,
+                  let marker = try? JSONDecoder().decode([String: String].self, from: pending.marker),
+                  marker["originalArtifactSHA256"] == sourceDigest,
+                  pending.folder.path == chatScratch.appendingPathComponent("projects/" + pending.package).standardizedFileURL.path else { continue }
+            try validatePendingMod(pending)
+            result.append(pending.source)
+        }
+        return result
+    }
+
+    private func pendingModURL(_ package: String) -> URL {
+        privateRoot.appendingPathComponent("pending-mods/" + package + ".json")
+    }
+
+    private func readPendingMod(_ file: URL) throws -> PendingMod? {
+        try requirePrivate(file)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let pending = try JSONDecoder().decode(PendingMod.self, from: Data(contentsOf: file))
+        guard pending.package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil,
+              file.lastPathComponent == pending.package + ".json" else { throw Failure.unsafePath }
+        if try makeCoordinator().projects.contains(where: { $0.id == pending.id && $0.packageName == pending.package }) { return nil }
+        return pending
+    }
+
+    private func validatePendingMod(_ pending: PendingMod) throws {
+        guard try Self.folderIdentity(pending.folder) == pending.folderIdentity else { throw Failure.unsafePath }
+    }
+
+    private func registerPendingMod(workspace folder: URL, package: String) throws {
+        guard package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil else { return }
+        guard let pending = try readPendingMod(pendingModURL(package)) else { return }
+        guard pending.folder.path == folder.path else { throw Failure.unregisteredWorkspace }
+        try validatePendingMod(pending)
+        guard let source = BuildCardSource.resolved(package: package, in: folder) else { throw Failure.missingSource }
+        if source.language == .rust {
+            let cargo = try Self.read(source.directory + "/Cargo.toml", in: folder, limit: 8 << 20)
+            let text = String(decoding: cargo, as: UTF8.self)
+            let section = text.components(separatedBy: "[package]").dropFirst().first?.components(separatedBy: "\n[").first ?? ""
+            let name = NSRegularExpression.escapedPattern(for: package)
+            guard section.range(of: "(?m)^\\s*name\\s*=\\s*[\"']" + name + "[\"']\\s*(?:#.*)?$", options: .regularExpression) != nil else { throw Failure.missingSource }
+        }
+        let leaf = folder.appendingPathComponent(source.directory)
+        let marker = leaf.appendingPathComponent(".violet-mod.json")
+        if FileManager.default.fileExists(atPath: marker.path) {
+            guard try Self.read(".violet-mod.json", in: leaf, limit: 64 << 10) == pending.marker else { throw Failure.unsafePath }
+        } else {
+            guard Self.plain(leaf), leaf.resolvingSymlinksInPath().path == leaf.path else { throw Failure.unsafePath }
+            try pending.marker.write(to: marker, options: .withoutOverwriting)
+        }
+        try registerMod(workspace: pending.folder, leaf: leaf, package: pending.package,
+            original: pending.original, title: pending.title, origin: pending.origin,
+            parentWorkspace: pending.parentWorkspace, parentBuildID: pending.parentBuildID, reservedID: pending.id)
+        try FileManager.default.removeItem(at: pendingModURL(package))
+    }
+
     /// Called by ModRequest after copying the app. Only this host callback may
     /// register a fork. A marker in an arbitrary tool workspace is never authority.
     func registerMod(workspace folder: URL, leaf: URL, package: String, original: String,
-                     title: String, origin: ProjectCatalog.Origin, parentWorkspace: URL?, parentBuildID: UUID? = nil) throws {
+                     title: String, origin: ProjectCatalog.Origin, parentWorkspace: URL?, parentBuildID: UUID? = nil, reservedID: UUID? = nil) throws {
         Self.lock.lock(); defer { Self.lock.unlock() }
         guard package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil,
               package.utf8.count == 12, folder.lastPathComponent == package,
@@ -928,10 +1090,10 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             try marker.write(to: canonical.appendingPathComponent(".violet-mod.json"), options: .withoutOverwriting)
             if let parent {
                 guard parent.language.rawValue == language.rawValue else { throw Failure.languageMismatch }
-                try coordinator.fork(projectID: parent.id, title: title, sourceFolder: canonical)
+                try coordinator.fork(projectID: parent.id, title: title, sourceFolder: canonical, reservedID: reservedID)
             } else {
                 try coordinator.fork(title: title, sourceFolder: canonical,
-                                     language: ProjectCatalog.Language(rawValue: language.rawValue)!, origin: origin)
+                                     language: ProjectCatalog.Language(rawValue: language.rawValue)!, origin: origin, reservedID: reservedID)
             }
         } catch {
             try? fm.removeItem(at: canonical)
@@ -967,9 +1129,13 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
         Self.lock.lock(); defer { Self.lock.unlock() }
         let folder = folder.standardizedFileURL
         guard Self.plain(folder), folder.resolvingSymlinksInPath().path == folder.path else { throw Failure.unsafePath }
+        try registerPendingMod(workspace: folder, package: package)
         let catalogFile = privateRoot.appendingPathComponent("catalog.json")
         try requirePrivate(catalogFile)
-        guard fresh != nil || FileManager.default.fileExists(atPath: catalogFile.path) else { return nil }
+        guard fresh != nil || FileManager.default.fileExists(atPath: catalogFile.path) else {
+            if package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil { throw Failure.unregisteredWorkspace }
+            return nil
+        }
         let catalog = try ProjectCatalog(file: catalogFile, workspaceRoot: workspace)
         let project: ProjectCatalog.Project
         if let projectID = UUID(uuidString: folder.lastPathComponent), folder.deletingLastPathComponent().lastPathComponent == "project-edits" {
@@ -992,7 +1158,10 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             }
             project = existing
         } else {
-            guard let fresh else { return nil }
+            guard let fresh else {
+                if package.range(of: "^mod[0-9a-f]{9}$", options: .regularExpression) != nil { throw Failure.unregisteredWorkspace }
+                return nil
+            }
             guard fresh.folder.path == folder.path, fresh.package == package, !catalog.isReserved(package),
                   BuildCardSource.existing(package, in: folder) == fresh.language,
                   let language = ProjectCatalog.Language(rawValue: fresh.language.rawValue) else { throw Failure.unregisteredWorkspace }
@@ -1054,18 +1223,18 @@ final class BuildCardHistory: ProjectSourceRestoreAccess {
             return Snapshot(root: root.standardizedFileURL, package: source.package, language: source.language,
                             files: files, extendedSourceSet: true, layout: .west3d)
         }
-        let excluded: Set<String> = ["target", "build", "dist", "node_modules", "data", "saves", "logs", "credentials", "secrets", "__pycache__"]
         var files: [String: Data] = [:]
         for case let relative as String in entries {
-            let components = relative.split(separator: "/")
-            let gameInput = source.layout == .deadWest && BuildCardSource.gameBuildInput(relative)
-            let gameDirectory = source.layout == .deadWest && (relative == "build" || relative == "build/west-art")
-            if components.contains(where: { $0.hasPrefix(".") || (excluded.contains($0.lowercased()) && !gameInput && !gameDirectory) }) { entries.skipDescendants(); continue }
             let path = source.directory + "/" + relative
+            guard ProjectHistory.sourcePathAllowed(path) else { entries.skipDescendants(); continue }
+            if source.layout == .deadWest && relative.hasPrefix("build/") &&
+                relative != "build/west-art" && !BuildCardSource.gameBuildInput(relative) {
+                entries.skipDescendants()
+                continue
+            }
             let file = root.appendingPathComponent(path)
             guard plain(file) else { throw Failure.unsafePath }
-            guard ProjectHistory.sourcePathAllowed(path),
-                  (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular else { continue }
+            guard (try? FileManager.default.attributesOfItem(atPath: file.path)[.type]) as? FileAttributeType == .typeRegular else { continue }
             files[path] = try read(path, in: root, limit: 8 * 1024 * 1024)
         }
         guard source.requiredPaths.allSatisfy({ files[$0] != nil }) else { throw Failure.missingSource }

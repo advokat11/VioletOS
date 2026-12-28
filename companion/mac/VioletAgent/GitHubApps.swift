@@ -39,7 +39,6 @@ enum GitHubApps {
         request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
         let (artifact, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200, artifact.count == release.size,
-              artifact.count <= 32 * 1024 * 1024,
               let program = BuildCardSource.twinProgramBytes(raw: artifact) else {
             throw ModSourceIdentity.Failure.unverifiableRelease
         }
@@ -52,7 +51,13 @@ enum GitHubApps {
             try ReleasedAppDownload.validate(artifact, expectedSize: release.size, python: release.architecture == "python")
         }
         let digest = ModSourceIdentity.hash(program)
-        try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: digest)
+        // Store can wrap the exact published program into the same deterministic
+        // bundle as the Mac. Match that representation without trusting its name.
+        let mountedDigest: String
+        if let installedDigest, installedDigest != digest, !artifact.starts(with: AppBundleDelivery.magic) {
+            mountedDigest = ModSourceIdentity.hash(try EmulatorVBDL1.packSingleApp(name: app.package, binaryData: artifact))
+        } else { mountedDigest = digest }
+        try ModSourceIdentity.verify(installedDigest: installedDigest, artifactDigest: mountedDigest)
         let revision = try await releaseRevision(repository: repo, tag: tag, session: session)
         var folder: URL?
         let result = await fetch(repo, workspace: workspace, sourceHelper: sourceHelper,
@@ -62,7 +67,7 @@ enum GitHubApps {
             guard let bytes = try? Data(contentsOf: folder.appendingPathComponent("main.py")),
                   bytes == program else { throw ModSourceIdentity.Failure.changedSource }
         }
-        var input = ModInput(folder: folder, repository: repo, release: tag, revision: revision, artifactDigest: digest)
+        var input = ModInput(folder: folder, repository: repo, release: tag, revision: revision, artifactDigest: mountedDigest)
         input.releaseURL = release.url
         input.releaseAssetID = release.assetID
         return input
@@ -224,7 +229,7 @@ enum GitHubApps {
             var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(downloadRepo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
             let (tgz, tarResp) = try await session.data(for: tarReq)
-            guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {
+            guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty else {
                 return (false, "Could not download \(repo).")
             }
             let fm = FileManager.default
