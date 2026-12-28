@@ -5,6 +5,7 @@ pub mod ce_htc_wmi;
 pub mod dp;
 pub mod hw;
 pub mod mhi;
+pub mod mpss;
 pub mod pcie;
 pub mod qmi;
 #[cfg(target_os = "none")]
@@ -317,5 +318,116 @@ mod tests {
         assert_eq!(&out[..got], &reset_cc);
         assert!(p.skipped_vse >= 2);
         assert_eq!(p.first_non_h4, 0x00);
+    }
+
+    #[test]
+    fn mpss_smem_glink_ipcrtr_and_qrtr_discovery() {
+        struct MockSmem {
+            mem: Vec<u8>,
+            kicks: u32,
+        }
+        impl mpss::MpssIo for MockSmem {
+            fn len(&self) -> usize { self.mem.len() }
+            fn rd8(&self, off: usize) -> u8 { self.mem[off] }
+            fn wr8(&mut self, off: usize, v: u8) { self.mem[off] = v; }
+            fn rd16(&self, off: usize) -> u16 { u16::from_le_bytes([self.mem[off], self.mem[off + 1]]) }
+            fn rd32(&self, off: usize) -> u32 {
+                u32::from_le_bytes([self.mem[off], self.mem[off + 1], self.mem[off + 2], self.mem[off + 3]])
+            }
+            fn wr32(&mut self, off: usize, v: u32) { self.mem[off..off + 4].copy_from_slice(&v.to_le_bytes()); }
+            fn kick_ipcc(&mut self) { self.kicks += 1; }
+            fn fence(&self) {}
+        }
+
+        let mut io = MockSmem { mem: vec![0u8; 0x20000], kicks: 0 };
+        let pt = io.mem.len() - 4096;
+        io.mem[pt..pt + 4].copy_from_slice(&mpss::PTABLE_MAGIC.to_le_bytes());
+        io.mem[pt + 8..pt + 12].copy_from_slice(&1u32.to_le_bytes());
+        let e = pt + 32;
+        let poff = 0x1000usize;
+        let psize = 0x10000usize;
+        io.mem[e..e + 4].copy_from_slice(&(poff as u32).to_le_bytes());
+        io.mem[e + 4..e + 8].copy_from_slice(&(psize as u32).to_le_bytes());
+        io.mem[e + 12..e + 14].copy_from_slice(&0u16.to_le_bytes()); // APPS
+        io.mem[e + 14..e + 16].copy_from_slice(&1u16.to_le_bytes()); // MPSS
+        io.mem[e + 16..e + 20].copy_from_slice(&64u32.to_le_bytes());
+        io.mem[poff..poff + 4].copy_from_slice(&mpss::PART_MAGIC.to_le_bytes());
+        io.mem[poff + 16..poff + 20].copy_from_slice(&(psize as u32).to_le_bytes());
+
+        let mut cur = 32usize;
+        let mut add_item = |io: &mut MockSmem, item: u16, sz: usize| -> usize {
+            let aligned = (sz + 7) & !7;
+            let h = poff + cur;
+            io.mem[h..h + 2].copy_from_slice(&mpss::PRIVATE_CANARY.to_le_bytes());
+            io.mem[h + 2..h + 4].copy_from_slice(&item.to_le_bytes());
+            io.mem[h + 4..h + 8].copy_from_slice(&(aligned as u32).to_le_bytes());
+            cur += 16 + aligned;
+            io.mem[poff + 12..poff + 16].copy_from_slice(&(cur as u32).to_le_bytes());
+            h + 16
+        };
+        let desc = add_item(&mut io, mpss::ITEM_GLINK_DESC, 32);
+        let _tx = add_item(&mut io, mpss::ITEM_GLINK_TX_FIFO, 4096);
+        let rx = add_item(&mut io, mpss::ITEM_GLINK_RX_FIFO, 4096);
+
+        let mut rx_head = 0usize;
+        let mut push_rx = |io: &mut MockSmem, cmd: u16, p1: u16, p2: u32, body: &[u8]| {
+            let total = (8 + body.len() + 7) & !7;
+            let mut f = vec![0u8; total];
+            f[0..2].copy_from_slice(&cmd.to_le_bytes());
+            f[2..4].copy_from_slice(&p1.to_le_bytes());
+            f[4..8].copy_from_slice(&p2.to_le_bytes());
+            f[8..8 + body.len()].copy_from_slice(body);
+            for b in f {
+                io.mem[rx + rx_head] = b;
+                rx_head = (rx_head + 1) % 4096;
+            }
+            io.mem[desc + 12..desc + 16].copy_from_slice(&(rx_head as u32).to_le_bytes());
+        };
+
+        let mut link = mpss::MpssLink::new();
+        assert!(link.poll(&mut io)); // sends CMD_VERSION
+        assert_eq!(link.state_code(), 1);
+        assert_eq!(io.kicks, 1);
+
+        // Simulate MPSS VERSION_ACK + OPEN("IPCRTR", rcid=7) + OPEN_ACK(1) + INTENT(512, iid=9)
+        push_rx(&mut io, mpss::CMD_VERSION_ACK, 1, mpss::GLINK_FEATURE_INTENT_REUSE, &[]);
+        push_rx(&mut io, mpss::CMD_OPEN, 7, 7, b"IPCRTR\0");
+        push_rx(&mut io, mpss::CMD_OPEN_ACK, mpss::CH_IPCRTR, 0, &[]);
+        let mut intent_body = [0u8; 8];
+        intent_body[0..4].copy_from_slice(&512u32.to_le_bytes());
+        intent_body[4..8].copy_from_slice(&9u32.to_le_bytes());
+        push_rx(&mut io, mpss::CMD_INTENT, 7, 1, &intent_body);
+        assert!(link.poll(&mut io));
+        assert!(link.hello_sent);
+        assert_eq!(link.state_code(), 4);
+
+        // Simulate MPSS QRTR NEW_SERVER(DMS=0x02, inst=1, node=0, port=42) + NEW_LOOKUP(RMTFS=0x0e)
+        let make_ctrl = |qtype: u32, svc: u32, inst: u32, node: u32, port: u32| -> Vec<u8> {
+            let mut pkt = vec![0u8; 56];
+            pkt[0..4].copy_from_slice(&1u32.to_le_bytes());
+            pkt[4..8].copy_from_slice(&qtype.to_le_bytes());
+            pkt[20..24].copy_from_slice(&20u32.to_le_bytes());
+            pkt[32..36].copy_from_slice(&qtype.to_le_bytes());
+            pkt[36..40].copy_from_slice(&svc.to_le_bytes());
+            pkt[40..44].copy_from_slice(&inst.to_le_bytes());
+            pkt[44..48].copy_from_slice(&node.to_le_bytes());
+            pkt[48..52].copy_from_slice(&port.to_le_bytes());
+            let mut tx = vec![0u8; 8 + pkt.len()];
+            tx[0..4].copy_from_slice(&(pkt.len() as u32).to_le_bytes());
+            tx[8..].copy_from_slice(&pkt);
+            tx
+        };
+        let dms = make_ctrl(mpss::QRTR_TYPE_NEW_SERVER, mpss::QMI_SVC_DMS, 1, 0, 42);
+        push_rx(&mut io, mpss::CMD_TX_DATA, 7, 101, &dms);
+        let rmt = make_ctrl(mpss::QRTR_TYPE_NEW_LOOKUP, mpss::QMI_SVC_RMTFS, 0, 0, 77);
+        push_rx(&mut io, mpss::CMD_TX_DATA, 7, 102, &rmt);
+
+        assert!(link.poll(&mut io));
+        assert_eq!(link.state_code(), 5);
+        assert_eq!(link.server_count, 1);
+        assert_eq!(link.servers[0], mpss::QrtrService { service: 0x02, instance: 1, node: 0, port: 42 });
+        assert_eq!(link.lookup_count, 1);
+        assert_eq!(link.lookups[0].service, mpss::QMI_SVC_RMTFS);
+        assert_eq!(link.known_svc_mask, (1 << 0) | (1 << 1));
     }
 }

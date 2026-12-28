@@ -26,6 +26,10 @@ pub const CMDDB_VA: usize = 0x0c02_0000; // PA 0x81c6_0000 (32 KiB RO = 8 pages)
 pub const DIAG_VA: usize = 0x0c02_8000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_7000
 pub const BT_DIAG_VA: usize = 0x0c02_9000; // 4 KiB RW to RADIO, RO to USB_DIAG @ 0x4912_5000
 pub const POWER_DIAG_RO_VA: usize = 0x0c02_a000; // 4 KiB RO from POWER (RTC epoch at word 10)
+pub const MPSS_DIAG_VA: usize = 0x0c02_b000; // 4 KiB RW shared with STORAGE & USB_DIAG @ 0x4919_2000
+pub const MPSS_IPCC_VA: usize = 0x0c02_c000; // 4 KiB uncached RW (PA 0x0040_6000, send doorbell ONLY!)
+pub const MPSS_SMEM_VA: usize = 0x0cc0_0000; // 2 MiB uncached RW (PA 0x81d0_0000..0x81f0_0000)
+pub const MPSS_DIAG_MAGIC: u32 = 0x3153_504d; // "MPS1"
 pub const GCC_11E_VA: usize = 0x0c03_0000; // PA 0x0011_e000 (gcc_qupv3_wrap2_s6)
 pub const GCC_123_VA: usize = 0x0c03_1000; // PA 0x0012_3000 (gcc_qupv3_wrap2_core/m_ahb/s_ahb)
 pub const BT_UART_VA: usize = 0x0c03_2000; // PA 0x0089_8000 (QUPv3 SE14 GENI HS-UART)

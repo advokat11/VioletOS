@@ -36,6 +36,11 @@ enum {
   WAFFLE_AUDIO_PCM_AUDIO_VA = 0x09050000u,
   WAFFLE_AUDIO_DIAG_USB_VA = 0x49190000u,
   WAFFLE_DISPLAY_DIAG_USB_VA = 0x49191000u,
+  WAFFLE_MPSS_DIAG_STORAGE_VA = 0x0c10a000u,
+  WAFFLE_MPSS_DIAG_RADIO_VA = 0x0c02b000u,
+  WAFFLE_MPSS_IPCC_RADIO_VA = 0x0c02c000u,
+  WAFFLE_MPSS_SMEM_RADIO_VA = 0x0cc00000u,
+  WAFFLE_MPSS_DIAG_USB_VA = 0x49192000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
 
@@ -202,6 +207,46 @@ static inline void waffle_adsp_init(void) {
   check(seL4_CNode_Mint(procs[STORAGE].task.caps, 25, CAP_BITS,
                         seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
                         seL4_AllRights, 0x42000206ul)); /* SCM_PAS_SHUTDOWN */
+}
+#endif
+#ifdef WAFFLE_MPSS
+static inline void waffle_mpss_init(void) {
+  if (!procs[STORAGE].task.pd) return;
+  seL4_CPtr mframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(mframe, &procs[STORAGE].task, WAFFLE_MPSS_DIAG_STORAGE_VA, seL4_AllRights);
+  if (procs[RADIO].task.pd)
+    map_shared(mframe, &procs[RADIO].task, WAFFLE_MPSS_DIAG_RADIO_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(mframe, &procs[USB_DIAG].task, WAFFLE_MPSS_DIAG_USB_VA, seL4_CanRead);
+#endif
+  /* Mint badged seL4_CapSMC cap in STORAGE free slot 26 for QCOM_SCM_MP_ASSIGN. */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 26, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x42000c16ul)); /* SCM_MP_ASSIGN */
+  /* Share uncached IPCC (4 KiB) and SMEM (2 MiB) into RADIO for MPSS GLINK/QRTR. */
+  if (procs[RADIO].task.pd) {
+    for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+      struct device_page d = devices[i];
+      if (d.pa == 0x00406000u) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, WAFFLE_MPSS_IPCC_RADIO_VA,
+                                seL4_AllRights, seL4_ARM_ExecuteNever));
+      } else if (d.pa == 0x81d00000u || d.pa == 0x81e00000u) {
+        seL4_Word base_va = WAFFLE_MPSS_SMEM_RADIO_VA + (d.pa - 0x81d00000u);
+        for (unsigned k = 0; k < d.pieces; k++) {
+          seL4_CPtr copy = next_slot++;
+          check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                                seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));
+          check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd,
+                                  base_va + ((seL4_Word)k << d.piece_bits),
+                                  seL4_AllRights, seL4_ARM_ExecuteNever));
+        }
+      }
+    }
+  }
 }
 #endif
 #ifdef WAFFLE_AUDIO

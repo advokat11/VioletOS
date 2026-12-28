@@ -11,7 +11,7 @@ mod scan;
 #[path = "../../moto-g-pure/station.rs"]
 mod station;
 
-use super::{bt_hci, ce_htc_wmi, dp, hw::*, mhi::Mhi, pcie, qmi::Qmi};
+use super::{bt_hci, ce_htc_wmi, dp, hw::*, mhi::Mhi, mpss, pcie, qmi::Qmi};
 use crate::protocol::*;
 use core::ptr::addr_of_mut;
 use scan::passive_scan::{self, AccessPoint};
@@ -1430,6 +1430,7 @@ pub fn run() -> ! {
     let mut m = Message::default();
     loop {
         let bt_moved = bt_hci::service();
+        let mpss_moved = mpss::poll();
         let now_ms = unsafe { radio_monotonic_ms() };
         driver_poll();
         if state.connected != 0 {
@@ -1459,6 +1460,7 @@ pub fn run() -> ! {
             unsafe { ipc_reply(&mut reply) };
         } else {
             let busy = bt_moved != 0
+                || mpss_moved
                 || (state.connected != 0 && unsafe { station_net_frames() != 0 })
                 || unsafe { open_sockets_active() != 0 };
             if busy {

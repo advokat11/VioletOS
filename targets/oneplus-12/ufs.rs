@@ -601,6 +601,66 @@ pub mod elf32_mdt {
     }
 }
 
+/// Pure `qcom_scm_assign_mem` (`0x4200_0c16`, `arginfo = 0x1117`) descriptor builder.
+/// Layout matches YAAP `drivers/firmware/qcom_scm.c` and `targets/moto-g-play-2024/wlan/modem_boot.c`:
+///   words [0..2]:   `qcom_scm_mem_map_info { u64 mem_addr, u64 mem_size }` (16 B)
+///   word  [8]:      `u32 src_vmid` (4 B, zero-extended in u64 slot)
+///   words [16..25]: `qcom_scm_current_perm_info[N]` (24 B each: `{ u32 vmid, u32 perm, u64 ctx=0, u32 ctx_sz=0, u32 pad=0 }`)
+///   words [32..39]: `ext_args[7]` (`[src_sz=4, dest_pa, dest_sz=24*N, 0, 0, 0, 0]`)
+pub mod scm_assign {
+    pub const SMC_ID: u64 = 0x4200_0c16;
+    pub const ARGINFO: u64 = 0x1117;
+    pub const VMID_HLOS: u32 = 3;
+    pub const VMID_MSS_MSA: u32 = 15;
+    pub const PERM_RW: u32 = 6;
+
+    pub const MEM_OFF: usize = 0;
+    pub const SRC_OFF: usize = 8 * 8;
+    pub const DST_OFF: usize = 16 * 8;
+    pub const EXT_OFF: usize = 32 * 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Desc {
+        pub words: [u64; 40],
+        pub mem_pa: u64,
+        pub mem_sz: u64,
+        pub src_pa: u64,
+        pub ext_pa: u64,
+    }
+
+    pub fn build(
+        base_pa: u64,
+        mem_addr: u64,
+        mem_size: u64,
+        src_vmid: u32,
+        dsts: &[(u32, u32)],
+    ) -> Option<Desc> {
+        if mem_size == 0 || dsts.is_empty() || dsts.len() > 3 {
+            return None;
+        }
+        let mut w = [0u64; 40];
+        w[0] = mem_addr;
+        w[1] = mem_size;
+        w[8] = u64::from(src_vmid);
+        for (i, &(vmid, perm)) in dsts.iter().enumerate() {
+            let slot = 16 + i * 3;
+            w[slot] = u64::from(vmid) | (u64::from(perm) << 32);
+            w[slot + 1] = 0;
+            w[slot + 2] = 0;
+        }
+        w[32] = 4; // src_sz (1 * sizeof(u32))
+        w[33] = base_pa + DST_OFF as u64;
+        w[34] = (dsts.len() as u64) * 24;
+        Some(Desc {
+            words: w,
+            mem_pa: base_pa + MEM_OFF as u64,
+            mem_sz: 16,
+            src_pa: base_pa + SRC_OFF as u64,
+            ext_pa: base_pa + EXT_OFF as u64,
+        })
+    }
+}
+
 pub fn fat_read_file_into<R: PartReader>(
     r: &mut R,
     bpb: &FatBpb,
@@ -1445,6 +1505,7 @@ mod hw {
                 cache: [0u8; BLOCK],
             };
             adsp_pas_boot(&mut adsp_reader, &bpb);
+            mpss_pas_boot(&mut adsp_reader, &bpb);
         }
 
         diag(4, host.scsi_reads);
@@ -1476,6 +1537,7 @@ mod hw {
     }
 
     const ADSP_DIAG_VA: usize = 0x0c10_7000;
+    const MPSS_DIAG_VA: usize = 0x0c10_a000;
     const IPCC_VA: usize = 0x0c10_5000;
     const QMP_VA: usize = 0x0c10_6000;
     const SMEM_VA: usize = 0x0cc0_0000;
@@ -1492,6 +1554,8 @@ mod hw {
 
     const AUDIO_PT_OFF: usize = 0x0002_4000; // L1/L2/L3 (12 KiB) at PA 0xb2a2_4000
     const AUDIO_PT_PA: u64 = 0xb2a2_4000;
+    const SCM_ASSIGN_OFF: usize = 0x0002_8000; // 4 KiB scratch for qcom_scm_assign_mem at PA 0xb2a2_8000
+    const SCM_ASSIGN_PA: u64 = 0xb2a2_8000;
     const AUDIO_DMA_OFF: usize = 0x0008_0000; // 512 KiB audio DMA pool at PA 0xb2a8_0000
     const AUDIO_DMA_PA: u64 = 0xb2a8_0000;
     const AUDIO_DMA_BYTES: usize = 0x0008_0000;
@@ -1502,26 +1566,43 @@ mod hw {
 
     const DTB_META_OFF: usize = 0x0000_0000;
     const DTB_META_PA: u64 = 0xb2a0_0000;
+    const MPSS_DTB_META_OFF: usize = 0x0000_8000;
+    const MPSS_DTB_META_PA: u64 = 0xb2a0_8000;
     const ADSP_META_OFF: usize = 0x0001_0000;
     const ADSP_META_PA: u64 = 0xb2a1_0000;
+    const MPSS_META_OFF: usize = 0x0001_8000;
+    const MPSS_META_PA: u64 = 0xb2a1_8000;
     const DTB_LOAD_VA: usize = 0x1008_0000; // PA 0x9de8_0000..0x9df0_0000 (512 KiB uncached)
     const DTB_LOAD_PA: u64 = 0x9de8_0000;
     const DTB_MAX_SPAN: u32 = 0x0008_0000;
     const ADSP_LOAD_VA: usize = 0x1010_0000; // PA 0x9df0_0000..0xa318_0000 (82.5 MiB uncached)
     const ADSP_LOAD_PA: u64 = 0x9df0_0000;
     const ADSP_MAX_SPAN: u32 = 0x0528_0000;
+    const MPSS_LOAD_VA: usize = 0x2000_0000; // PA 0x8bc0_0000..0x99e0_0000 (226 MiB uncached)
+    const MPSS_LOAD_PA: u64 = 0x8bc0_0000;
+    const MPSS_MAX_SPAN: u32 = 0x0e20_0000;
+    const MPSS_DTB_LOAD_VA: usize = 0x2f00_0000; // PA 0x9b00_0000..0x9b08_0000 (512 KiB uncached)
+    const MPSS_DTB_LOAD_PA: u64 = 0x9b00_0000;
+    const MPSS_DTB_MAX_SPAN: u32 = 0x0008_0000;
 
     const SMC_SLOT_INFO: u32 = 20;
     const SMC_SLOT_INIT: u32 = 21;
     const SMC_SLOT_MEM: u32 = 22;
     const SMC_SLOT_AUTH: u32 = 23;
     const SMC_SLOT_CONT: u32 = 24;
+    const SMC_SLOT_ASSIGN: u32 = 26;
 
     const ADSP_DIAG_MAGIC: u32 = 0x3153_4441; // "ADS1"
+    const MPSS_DIAG_MAGIC: u32 = 0x3153_504d; // "MPS1"
 
     #[inline(always)]
     fn adiag(w: usize, v: u32) {
         unsafe { ((ADSP_DIAG_VA + w * 4) as *mut u32).write_volatile(v) };
+    }
+
+    #[inline(always)]
+    fn mdiag(w: usize, v: u32) {
+        unsafe { ((MPSS_DIAG_VA + w * 4) as *mut u32).write_volatile(v) };
     }
 
     #[inline(always)]
@@ -1544,10 +1625,19 @@ mod hw {
 
     fn write_uncached(mut dst: usize, src: &[u8]) {
         let mut i = 0usize;
-        while i < src.len() && (dst & 3) != 0 {
+        while i < src.len() && (dst & 7) != 0 {
             unsafe { (dst as *mut u8).write_volatile(src[i]) };
             dst += 1;
             i += 1;
+        }
+        while src.len() - i >= 8 {
+            let q = u64::from_le_bytes([
+                src[i], src[i + 1], src[i + 2], src[i + 3],
+                src[i + 4], src[i + 5], src[i + 6], src[i + 7],
+            ]);
+            unsafe { (dst as *mut u64).write_volatile(q) };
+            dst += 8;
+            i += 8;
         }
         while src.len() - i >= 4 {
             let w = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
@@ -1563,10 +1653,15 @@ mod hw {
     }
 
     fn zero_uncached(mut dst: usize, mut len: usize) {
-        while len > 0 && (dst & 3) != 0 {
+        while len > 0 && (dst & 7) != 0 {
             unsafe { (dst as *mut u8).write_volatile(0) };
             dst += 1;
             len -= 1;
+        }
+        while len >= 8 {
+            unsafe { (dst as *mut u64).write_volatile(0) };
+            dst += 8;
+            len -= 8;
         }
         while len >= 4 {
             unsafe { (dst as *mut u32).write_volatile(0) };
@@ -1586,68 +1681,84 @@ mod hw {
         dsb();
     }
 
-    fn qmp_toggle_adsp_load_state() -> u32 {
+    /// Send `{class: image, res: load_state, name: <name>, val: on}` over AOSS QMP.
+    /// Reuses an already-open QMP channel (`QMP_VA + 0x30 == 0xffff`) on subsequent subsystems.
+    fn qmp_send_load_state(name: &[u8], record_adsp_diag: bool) -> (u32, u32) {
         let magic = rd(QMP_VA + 0x00);
-        adiag(6, magic);
+        if record_adsp_diag { adiag(6, magic); }
         if magic != 0x4d41_494c {
-            return 1; // bad magic
+            return (1, magic);
         }
         let ver = rd(QMP_VA + 0x04);
         if ver != 1 {
-            return 2; // bad version
+            return (2, ver);
         }
-        let ulink = rd(QMP_VA + 0x0c);
-        adiag(7, ulink);
-        wr(QMP_VA + 0x10, ulink); // ack ucore link
-        wr(QMP_VA + 0x24, 0x0000_ffff); // mcore link up
-        qmp_kick_aop();
-        let mut ok = false;
-        for _ in 0..200 {
-            if rd(QMP_VA + 0x28) == 0x0000_ffff {
-                ok = true;
-                break;
+        if rd(QMP_VA + 0x30) != 0x0000_ffff || rd(QMP_VA + 0x14) != 0x0000_ffff {
+            let ulink = rd(QMP_VA + 0x0c);
+            if record_adsp_diag { adiag(7, ulink); }
+            wr(QMP_VA + 0x10, ulink); // ack ucore link
+            wr(QMP_VA + 0x24, 0x0000_ffff); // mcore link up
+            qmp_kick_aop();
+            let mut ok = false;
+            for _ in 0..200 {
+                if rd(QMP_VA + 0x28) == 0x0000_ffff {
+                    ok = true;
+                    break;
+                }
+                delay_ms(1);
             }
-            delay_ms(1);
-        }
-        if !ok {
-            return 3; // link ack timeout
-        }
-        wr(QMP_VA + 0x2c, 0x0000_ffff); // mcore ch up
-        qmp_kick_aop();
-        ok = false;
-        for _ in 0..200 {
-            let uch = rd(QMP_VA + 0x14);
-            adiag(8, uch);
-            if uch == 0x0000_ffff {
-                ok = true;
-                break;
+            if !ok {
+                return (3, rd(QMP_VA + 0x28));
             }
-            delay_ms(1);
-        }
-        if !ok {
-            return 4; // ucore ch timeout
-        }
-        wr(QMP_VA + 0x18, 0x0000_ffff); // ack ucore ch
-        qmp_kick_aop();
-        ok = false;
-        for _ in 0..200 {
-            if rd(QMP_VA + 0x30) == 0x0000_ffff {
-                ok = true;
-                break;
+            wr(QMP_VA + 0x2c, 0x0000_ffff); // mcore ch up
+            qmp_kick_aop();
+            ok = false;
+            for _ in 0..200 {
+                let uch = rd(QMP_VA + 0x14);
+                if record_adsp_diag { adiag(8, uch); }
+                if uch == 0x0000_ffff {
+                    ok = true;
+                    break;
+                }
+                delay_ms(1);
             }
-            delay_ms(1);
-        }
-        if !ok {
-            return 5; // ch ack timeout
+            if !ok {
+                return (4, rd(QMP_VA + 0x14));
+            }
+            wr(QMP_VA + 0x18, 0x0000_ffff); // ack ucore ch
+            qmp_kick_aop();
+            ok = false;
+            for _ in 0..200 {
+                if rd(QMP_VA + 0x30) == 0x0000_ffff {
+                    ok = true;
+                    break;
+                }
+                delay_ms(1);
+            }
+            if !ok {
+                return (5, rd(QMP_VA + 0x30));
+            }
         }
         let mbox_sz = rd(QMP_VA + 0x34) as usize;
         let mbox_off = rd(QMP_VA + 0x38) as usize;
         if mbox_sz < 68 || mbox_off + 68 > 0x400 {
-            return 6;
+            return (6, mbox_sz as u32);
+        }
+        for _ in 0..200 {
+            if rd(QMP_VA + mbox_off) == 0 {
+                break;
+            }
+            delay_ms(1);
         }
         let mut msg = [0u8; 64];
-        let s = b"{class: image, res: load_state, name: adsp, val: on}";
-        msg[..s.len()].copy_from_slice(s);
+        let pre = b"{class: image, res: load_state, name: ";
+        let suf = b", val: on}";
+        if pre.len() + name.len() + suf.len() > msg.len() {
+            return (8, 0);
+        }
+        msg[..pre.len()].copy_from_slice(pre);
+        msg[pre.len()..pre.len() + name.len()].copy_from_slice(name);
+        msg[pre.len() + name.len()..pre.len() + name.len() + suf.len()].copy_from_slice(suf);
         for w in 0..16 {
             let word = u32::from_le_bytes([msg[4 * w], msg[4 * w + 1], msg[4 * w + 2], msg[4 * w + 3]]);
             wr(QMP_VA + mbox_off + 4 + 4 * w, word);
@@ -1655,18 +1766,23 @@ mod hw {
         wr(QMP_VA + mbox_off, 64);
         let _ = rd(QMP_VA + mbox_off);
         qmp_kick_aop();
+        let mut rem = 64u32;
         for _ in 0..200 {
-            let rem = rd(QMP_VA + mbox_off);
-            adiag(9, rem);
+            rem = rd(QMP_VA + mbox_off);
+            if record_adsp_diag { adiag(9, rem); }
             if rem == 0 {
-                return 0; // ok
+                return (0, 0);
             }
             delay_ms(1);
         }
-        7 // send ack timeout
+        (7, rem)
     }
 
-    fn smem_prealloc() -> Result<(), u32> {
+    fn qmp_toggle_adsp_load_state() -> u32 {
+        qmp_send_load_state(b"adsp", true).0
+    }
+
+    fn smem_find_partition(remote_host: u16) -> Result<(usize, usize), u32> {
         const SMEM_SIZE: usize = 0x0020_0000;
         const PTABLE: usize = SMEM_SIZE - 4096;
         if rd(SMEM_VA + PTABLE) != 0x434f_5424 {
@@ -1676,21 +1792,25 @@ mod hw {
         if num > 64 {
             return Err(0x502);
         }
-        let mut found: Option<(usize, usize)> = None;
         for i in 0..num {
             let e = SMEM_VA + PTABLE + 32 + i * 48;
             let off = rd(e) as usize;
             let size = rd(e + 4) as usize;
             let h0 = unsafe { ((e + 12) as *const u16).read_volatile() };
             let h1 = unsafe { ((e + 14) as *const u16).read_volatile() };
-            if ((h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0)) && off + size <= SMEM_SIZE && size >= 32 {
-                if rd(SMEM_VA + off) == 0x5452_5024 {
-                    found = Some((off, size));
-                    break;
-                }
+            if ((h0 == 0 && h1 == remote_host) || (h0 == remote_host && h1 == 0))
+                && off + size <= SMEM_SIZE
+                && size >= 32
+                && rd(SMEM_VA + off) == 0x5452_5024
+            {
+                return Ok((off, size));
             }
         }
-        let (poff, psize) = found.ok_or(0x503u32)?;
+        Err(0x503)
+    }
+
+    fn smem_prealloc() -> Result<(), u32> {
+        let (poff, psize) = smem_find_partition(2)?;
         adiag(19, 1);
         adiag(20, poff as u32);
         adiag(21, psize as u32);
@@ -1760,13 +1880,21 @@ mod hw {
         Ok(poff + free_u + 16)
     }
 
-    fn smem_publish_smp2p(poff: usize, psize: usize) -> Result<usize, u32> {
-        let smp_off = smem_alloc_item(poff, psize, 429, 340)?;
+    fn smem_publish_smp2p_for(
+        poff: usize,
+        psize: usize,
+        item: u16,
+        remote_pid: u32,
+        ipcc_client: u32,
+        include_sleepstate: bool,
+    ) -> Result<usize, u32> {
+        let smp_off = smem_alloc_item(poff, psize, item, 340)?;
         let base = SMEM_VA + smp_off;
         wr(base + 0 * 4, 0);
         wr(base + 1 * 4, 0);
-        wr(base + 2 * 4, 2u32 << 16); // remote_pid=2 (ADSP), local_pid=0 (APPS)
-        wr(base + 3 * 4, (2u32 << 16) | 16u32); // valid_entries=2, total_entries=16
+        wr(base + 2 * 4, remote_pid << 16); // local_pid=0 (APPS)
+        let valid_entries = if include_sleepstate { 2u32 } else { 1u32 };
+        wr(base + 3 * 4, (valid_entries << 16) | 16u32);
         wr(base + 4 * 4, 0);
         // Entry 0: "master-kernel" = 0
         wr(base + 5 * 4, 0x7473_616d);
@@ -1774,20 +1902,47 @@ mod hw {
         wr(base + 7 * 4, 0x656e_7265);
         wr(base + 8 * 4, 0x0000_006c);
         wr(base + 9 * 4, 0);
-        // Entry 1: "sleepstate" = BIT(12) PROC_AWAKE
-        wr(base + 10 * 4, 0x6565_6c73);
-        wr(base + 11 * 4, 0x6174_7370);
-        wr(base + 12 * 4, 0x0000_6574);
-        wr(base + 13 * 4, 0);
-        wr(base + 14 * 4, 1u32 << 12);
+        if include_sleepstate {
+            // Entry 1: "sleepstate" = BIT(12) PROC_AWAKE
+            wr(base + 10 * 4, 0x6565_6c73);
+            wr(base + 11 * 4, 0x6174_7370);
+            wr(base + 12 * 4, 0x0000_6574);
+            wr(base + 13 * 4, 0);
+            wr(base + 14 * 4, 1u32 << 12);
+        }
         dsb();
         wr(base + 0 * 4, 0x504d_5324); // "$SMP"
         dsb();
         wr(base + 1 * 4, (1u32 << 8) | 1u32); // version=1, features=SMP2P_FEATURE_SSR_ACK(1)
         dsb();
-        wr(IPCC_VA + 0x0c, (3u32 << 16) | 2u32); // IPCC client=3 (LPASS), sig=2 (SMP2P)
+        wr(IPCC_VA + 0x0c, (ipcc_client << 16) | 2u32); // sig=2 (SMP2P)
         dsb();
         Ok(smp_off)
+    }
+
+    fn smem_publish_smp2p(poff: usize, psize: usize) -> Result<usize, u32> {
+        smem_publish_smp2p_for(poff, psize, 429, 2, 3, true)
+    }
+
+    fn scm_assign_mem_single(pa: u64, size: u64, src_vmid: u32, dst_vmid: u32, dst_perm: u32) -> (u64, u64) {
+        let Some(desc) = scm_assign::build(SCM_ASSIGN_PA, pa, size, src_vmid, &[(dst_vmid, dst_perm)]) else {
+            return (0xdead_0001, 0);
+        };
+        let dst = (PAS_META_VA + SCM_ASSIGN_OFF) as *mut u64;
+        for (i, &w) in desc.words.iter().enumerate() {
+            unsafe { write_volatile(dst.add(i), w) };
+        }
+        dsb();
+        let (mut r1, mut r2, mut r3) = (0u64, 0u64, 0u64);
+        let rc = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_ASSIGN, SMC_SLOT_CONT,
+                scm_assign::SMC_ID, scm_assign::ARGINFO,
+                desc.mem_pa, desc.mem_sz, desc.src_pa, desc.ext_pa,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        (rc, r1)
     }
 
     fn format_seg_name(prefix: &[u8], idx: u8, out: &mut [u8; 16]) -> usize {
@@ -2048,6 +2203,9 @@ mod hw {
         adiag(174, rd(SMMU_GR0_VA + 0x800 + 4 * slot_b));
     }
 
+    static mut PAS_MDT_BUF: [u8; 16384] = [0u8; 16384];
+    static mut PAS_SCRATCH: [u8; 65536] = [0u8; 65536];
+
     fn adsp_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
         let t0 = now_ms();
         for i in 0..32 {
@@ -2132,10 +2290,8 @@ mod hw {
 
         // 3. Load & authenticate adsp_dtb.mdt (PAS ID 0x24).
         // Keep large transfer buffers in .bss instead of STORAGE's 128 KiB stack.
-        static mut ADSP_MDT_BUF: [u8; 16384] = [0u8; 16384];
-        static mut ADSP_SCRATCH: [u8; 65536] = [0u8; 65536];
-        let mdt_buf: &mut [u8; 16384] = unsafe { &mut *core::ptr::addr_of_mut!(ADSP_MDT_BUF) };
-        let scratch: &mut [u8; 65536] = unsafe { &mut *core::ptr::addr_of_mut!(ADSP_SCRATCH) };
+        let mdt_buf: &mut [u8; 16384] = unsafe { &mut *core::ptr::addr_of_mut!(PAS_MDT_BUF) };
+        let scratch: &mut [u8; 65536] = unsafe { &mut *core::ptr::addr_of_mut!(PAS_SCRATCH) };
 
         let dtb_ent = match fat_lookup_path(reader, bpb, &[b"image", b"adsp_dtb.mdt"]) {
             Ok(e) if (e.size as usize) <= mdt_buf.len() => e,
@@ -2377,6 +2533,354 @@ mod hw {
         adiag(30, now_ms().wrapping_sub(t0));
         adiag(1, 10); // ADSP UP!
     }
+
+    // ========================================================================
+    // M10A: Strictly read-only Modem MPSS PAS boot (modem_dtb 0x26 + modem 4)
+    // ========================================================================
+    fn mpss_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
+        let t0 = now_ms();
+        for i in 0..48 {
+            mdiag(i, 0);
+        }
+        mdiag(0, MPSS_DIAG_MAGIC);
+        mdiag(1, 1);
+
+        // Warm-restart guard: if MPSS already populated SMEM host (0, 1) RX FIFO 480,
+        // NEVER write to MPSS_LOAD_VA / MPSS_DTB_LOAD_VA or re-invoke assign/PAS SMCs.
+        if let Ok((poff, psize)) = smem_find_partition(1) {
+            if let Some((_, rx_sz)) = smem_find_item(poff, psize, 480) {
+                if rx_sz >= 4096 {
+                    if let Ok(smp_off) = smem_publish_smp2p_for(poff, psize, 428, 1, 2, false) {
+                        mdiag(31, smp_off as u32);
+                    }
+                    mdiag(19, 1);
+                    mdiag(20, poff as u32);
+                    mdiag(21, psize as u32);
+                    if let Some((doff, _)) = smem_find_item(poff, psize, 478) {
+                        mdiag(22, doff as u32);
+                    }
+                    if let Some((toff, _)) = smem_find_item(poff, psize, 479) {
+                        mdiag(23, toff as u32);
+                    }
+                    if let Some((soff, ssz)) = smem_find_item(poff, psize, 435) {
+                        if ssz >= 40 {
+                            mdiag(28, rd(SMEM_VA + soff));
+                            mdiag(32, rd(SMEM_VA + soff + 12));
+                            mdiag(33, rd(SMEM_VA + soff + 36));
+                        }
+                    }
+                    mdiag(29, rx_sz as u32);
+                    mdiag(30, now_ms().wrapping_sub(t0));
+                    mdiag(1, 10);
+                    return;
+                }
+            }
+        }
+
+        // 1. Assign 3 mpss_dsm_mem_reg regions from HLOS (3) to MSS_MSA (15) RW (6).
+        const DSM_REGIONS: [(u64, u64); 3] = [
+            (0x86b0_0000, 0x0490_0000), // mpss_dsm_region@86b00000 (73 MiB)
+            (0x8b40_0000, 0x0080_0000), // mpss_dsm_region_2@8b400000 (8 MiB)
+            (0x8480_0000, 0x0020_0000), // qlink_logging_region@84800000 (2 MiB)
+        ];
+        let mut dsm_mask = 0u32;
+        for (idx, &(pa, sz)) in DSM_REGIONS.iter().enumerate() {
+            let (rc, r1) = scm_assign_mem_single(
+                pa, sz,
+                scm_assign::VMID_HLOS,
+                scm_assign::VMID_MSS_MSA,
+                scm_assign::PERM_RW,
+            );
+            let combined = if rc != 0 { rc as u32 } else { r1 as u32 };
+            mdiag(6 + idx, combined);
+            if rc != 0 || r1 != 0 {
+                mdiag(4, dsm_mask);
+                mdiag(2, 0x110 + idx as u32);
+                mdiag(3, combined);
+                return;
+            }
+            dsm_mask |= 1u32 << idx;
+        }
+        mdiag(4, dsm_mask);
+        mdiag(1, 2);
+
+        // 2. AOSS QMP load_state=on for "modem".
+        let (qmp_rc, qmp_rem) = qmp_send_load_state(b"modem", false);
+        mdiag(5, qmp_rc);
+        mdiag(9, qmp_rem);
+        mdiag(1, 3);
+
+        // Reuse STORAGE's .bss transfer buffers (never placed on stack).
+        let mdt_buf: &mut [u8; 16384] = unsafe { &mut *core::ptr::addr_of_mut!(PAS_MDT_BUF) };
+        let scratch: &mut [u8; 65536] = unsafe { &mut *core::ptr::addr_of_mut!(PAS_SCRATCH) };
+        let (mut r1, mut r2, mut r3) = (0u64, 0u64, 0u64);
+
+        // 3. Load & authenticate modem_dtb.mdt (PAS ID 0x26 -> PA 0x9b00_0000).
+        let dtb_ent = match fat_lookup_path(reader, bpb, &[b"image", b"modem_dtb.mdt"]) {
+            Ok(e) if (e.size as usize) <= mdt_buf.len() => e,
+            _ => { mdiag(2, 0x201); return; }
+        };
+        let mut dtb_mdt_len = 0usize;
+        if fat_read_file_into(reader, bpb, &dtb_ent, scratch, |chunk| {
+            let n = chunk.len().min(mdt_buf.len() - dtb_mdt_len);
+            mdt_buf[dtb_mdt_len..dtb_mdt_len + n].copy_from_slice(&chunk[..n]);
+            dtb_mdt_len += n;
+        }).is_err() {
+            mdiag(2, 0x202);
+            return;
+        }
+        let dtb_parsed = match elf32_mdt::parse(&mdt_buf[..dtb_mdt_len], MPSS_DTB_MAX_SPAN) {
+            Ok(p) => p,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        write_uncached(PAS_META_VA + MPSS_DTB_META_OFF, &mdt_buf[..dtb_mdt_len]);
+        dsb();
+        mdiag(13, dtb_parsed.span);
+
+        let dtb_init = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_INIT, SMC_SLOT_CONT,
+                0x4200_0201, 0x82, 0x26, MPSS_DTB_META_PA, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(10, if dtb_init != 0 { dtb_init as u32 } else { r1 as u32 });
+        if dtb_init != 0 || r1 != 0 {
+            mdiag(2, 0x203);
+            mdiag(3, if dtb_init != 0 { dtb_init as u32 } else { r1 as u32 });
+            return;
+        }
+        let dtb_mem = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_MEM, SMC_SLOT_CONT,
+                0x4200_0202, 0x3, 0x26, MPSS_DTB_LOAD_PA, u64::from(dtb_parsed.span), 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(11, if dtb_mem != 0 { dtb_mem as u32 } else { r1 as u32 });
+        if dtb_mem != 0 || r1 != 0 {
+            mdiag(2, 0x204);
+            mdiag(3, if dtb_mem != 0 { dtb_mem as u32 } else { r1 as u32 });
+            return;
+        }
+        let mut dtb_bytes = 0u32;
+        for i in 0..dtb_parsed.count {
+            let ph = dtb_parsed.phdrs[i];
+            if !ph.is_loadable_non_hash() {
+                continue;
+            }
+            let off = (ph.p_paddr - dtb_parsed.min_pa) as usize;
+            if ph.p_filesz > 0 {
+                let mut name = [0u8; 16];
+                let nlen = format_seg_name(b"modem_dtb", ph.index, &mut name);
+                let sent = match fat_lookup_path(reader, bpb, &[b"image", &name[..nlen]]) {
+                    Ok(e) => e,
+                    Err(()) => { mdiag(2, 0x205); return; }
+                };
+                let mut pos = 0usize;
+                if fat_read_file_into(reader, bpb, &sent, scratch, |chunk| {
+                    let take = chunk.len().min((ph.p_filesz as usize).saturating_sub(pos));
+                    write_uncached(MPSS_DTB_LOAD_VA + off + pos, &chunk[..take]);
+                    pos += take;
+                }).is_err() {
+                    mdiag(2, 0x206);
+                    return;
+                }
+                dtb_bytes = dtb_bytes.wrapping_add(pos as u32);
+            }
+            if ph.p_memsz > ph.p_filesz {
+                zero_uncached(MPSS_DTB_LOAD_VA + off + ph.p_filesz as usize, (ph.p_memsz - ph.p_filesz) as usize);
+            }
+        }
+        mdiag(14, dtb_bytes);
+        mdiag(1, 4);
+        dsb();
+        let dtb_auth = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_AUTH, SMC_SLOT_CONT,
+                0x4200_0205, 0x1, 0x26, 0, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(12, if dtb_auth != 0 { dtb_auth as u32 } else { r1 as u32 });
+        if dtb_auth != 0 || r1 != 0 {
+            mdiag(2, 0x207);
+            mdiag(3, if dtb_auth != 0 { dtb_auth as u32 } else { r1 as u32 });
+            return;
+        }
+        mdiag(1, 5);
+
+        // 4. Load modem.mdt + all 45 PT_LOAD non-hash segments (PAS ID 4 -> PA 0x8bc0_0000).
+        let t_load = now_ms();
+        let m_ent = match fat_lookup_path(reader, bpb, &[b"image", b"modem.mdt"]) {
+            Ok(e) if (e.size as usize) <= mdt_buf.len() => e,
+            _ => { mdiag(2, 0x301); return; }
+        };
+        let mut m_mdt_len = 0usize;
+        if fat_read_file_into(reader, bpb, &m_ent, scratch, |chunk| {
+            let n = chunk.len().min(mdt_buf.len() - m_mdt_len);
+            mdt_buf[m_mdt_len..m_mdt_len + n].copy_from_slice(&chunk[..n]);
+            m_mdt_len += n;
+        }).is_err() {
+            mdiag(2, 0x302);
+            return;
+        }
+        let m_parsed = match elf32_mdt::parse(&mdt_buf[..m_mdt_len], MPSS_MAX_SPAN) {
+            Ok(p) => p,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        write_uncached(PAS_META_VA + MPSS_META_OFF, &mdt_buf[..m_mdt_len]);
+        dsb();
+        mdiag(18, m_parsed.span);
+
+        let m_init = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_INIT, SMC_SLOT_CONT,
+                0x4200_0201, 0x82, 4, MPSS_META_PA, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(24, if m_init != 0 { m_init as u32 } else { r1 as u32 });
+        if m_init != 0 || r1 != 0 {
+            mdiag(2, 0x303);
+            mdiag(3, if m_init != 0 { m_init as u32 } else { r1 as u32 });
+            return;
+        }
+        let m_mem = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_MEM, SMC_SLOT_CONT,
+                0x4200_0202, 0x3, 4, MPSS_LOAD_PA, u64::from(m_parsed.span), 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(25, if m_mem != 0 { m_mem as u32 } else { r1 as u32 });
+        if m_mem != 0 || r1 != 0 {
+            mdiag(2, 0x304);
+            mdiag(3, if m_mem != 0 { m_mem as u32 } else { r1 as u32 });
+            return;
+        }
+
+        let mut total_bytes = 0u32;
+        let mut loaded_segs = 0u32;
+        for i in 0..m_parsed.count {
+            let ph = m_parsed.phdrs[i];
+            if !ph.is_loadable_non_hash() {
+                continue;
+            }
+            let off = (ph.p_paddr - m_parsed.min_pa) as usize;
+            if ph.p_filesz > 0 {
+                let mut name = [0u8; 16];
+                let nlen = format_seg_name(b"modem", ph.index, &mut name);
+                let sent = match fat_lookup_path(reader, bpb, &[b"image", &name[..nlen]]) {
+                    Ok(e) => e,
+                    Err(()) => { mdiag(2, 0x305); mdiag(3, u32::from(ph.index)); return; }
+                };
+                let mut pos = 0usize;
+                let r = fat_read_file_into(reader, bpb, &sent, scratch, |chunk| {
+                    let take = chunk.len().min((ph.p_filesz as usize).saturating_sub(pos));
+                    write_uncached(MPSS_LOAD_VA + off + pos, &chunk[..take]);
+                    pos += take;
+                });
+                if r.is_err() {
+                    mdiag(2, 0x306);
+                    mdiag(3, u32::from(ph.index));
+                    return;
+                }
+                total_bytes = total_bytes.wrapping_add(pos as u32);
+            }
+            if ph.p_memsz > ph.p_filesz {
+                zero_uncached(
+                    MPSS_LOAD_VA + off + ph.p_filesz as usize,
+                    (ph.p_memsz - ph.p_filesz) as usize,
+                );
+            }
+            loaded_segs += 1;
+        }
+        mdiag(15, loaded_segs);
+        mdiag(16, total_bytes);
+        mdiag(17, now_ms().wrapping_sub(t_load));
+        mdiag(1, 6);
+
+        // 5. Pre-allocate SMEM partition (0, 1) items 478 (desc), 479 (TX FIFO), 428 (SMP2P).
+        let (poff, psize) = match smem_find_partition(1) {
+            Ok(v) => v,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        mdiag(19, 1);
+        mdiag(20, poff as u32);
+        mdiag(21, psize as u32);
+        let desc_off = match smem_alloc_item(poff, psize, 478, 32) {
+            Ok(o) => o,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        let tx_off = match smem_alloc_item(poff, psize, 479, 16384) {
+            Ok(o) => o,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        let smp_off = match smem_publish_smp2p_for(poff, psize, 428, 1, 2, false) {
+            Ok(o) => o,
+            Err(e) => { mdiag(2, e); return; }
+        };
+        mdiag(22, desc_off as u32);
+        mdiag(23, tx_off as u32);
+        mdiag(31, smp_off as u32);
+        mdiag(1, 7);
+
+        // 6. Authenticate and release MPSS (PAS ID 4). NEVER touch MPSS_LOAD_VA afterwards!
+        dsb();
+        let m_auth = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_AUTH, SMC_SLOT_CONT,
+                0x4200_0205, 0x1, 4, 0, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        mdiag(26, if m_auth != 0 { m_auth as u32 } else { r1 as u32 });
+        if m_auth != 0 || r1 != 0 {
+            mdiag(2, 0x307);
+            mdiag(3, if m_auth != 0 { m_auth as u32 } else { r1 as u32 });
+            return;
+        }
+        mdiag(1, 8);
+
+        // 7. Poll SMEM partition (0, 1) up to 4000 ms for MPSS RX FIFO 480 & SMP2P 435.
+        let t_wait = now_ms();
+        let mut rx_len = 0u32;
+        let mut smp_magic = 0u32;
+        let mut smp_entries = 0u32;
+        let mut smp_val0 = 0u32;
+        for _ in 0..400 {
+            if let Some((soff, ssz)) = smem_find_item(poff, psize, 435) {
+                if ssz >= 40 {
+                    smp_magic = rd(SMEM_VA + soff);
+                    smp_entries = rd(SMEM_VA + soff + 12);
+                    smp_val0 = rd(SMEM_VA + soff + 36);
+                }
+            }
+            if let Some((_, sz)) = smem_find_item(poff, psize, 480) {
+                rx_len = sz as u32;
+                if rx_len >= 4096 {
+                    break;
+                }
+            }
+            delay_ms(10);
+        }
+        mdiag(27, now_ms().wrapping_sub(t_wait));
+        mdiag(28, smp_magic);
+        mdiag(29, rx_len);
+        mdiag(32, smp_entries);
+        mdiag(33, smp_val0);
+        if let Some((coff, csz)) = smem_find_item(poff, psize, 421) {
+            mdiag(34, csz as u32);
+            for w in 0..4 {
+                if (w + 1) * 4 <= csz {
+                    mdiag(35 + w, rd(SMEM_VA + coff + w * 4));
+                }
+            }
+        }
+        mdiag(30, now_ms().wrapping_sub(t0));
+        mdiag(1, if rx_len >= 4096 { 10 } else { 9 });
+    }
 }
 
 #[cfg(target_os = "none")]
@@ -2599,5 +3103,58 @@ mod tests {
         assert!(!collides(0x8020_1044, 0x1001));
         assert!(!collides(0x8080_1004, 0x1061));
         assert!(!collides(0x8020_1044, 0x1061));
+    }
+
+    #[test]
+    fn scm_assign_and_mpss_47_phdrs() {
+        // Verify qcom_scm_assign_mem descriptor matches YAAP qcom_scm.c / Moto modem_boot.c.
+        let d = scm_assign::build(
+            0xb2a2_8000,
+            0x86b0_0000,
+            0x0490_0000,
+            scm_assign::VMID_HLOS,
+            &[(scm_assign::VMID_MSS_MSA, scm_assign::PERM_RW)],
+        )
+        .unwrap();
+        assert_eq!(d.mem_pa, 0xb2a2_8000);
+        assert_eq!(d.mem_sz, 16);
+        assert_eq!(d.src_pa, 0xb2a2_8040);
+        assert_eq!(d.ext_pa, 0xb2a2_8100);
+        assert_eq!(d.words[0], 0x86b0_0000);
+        assert_eq!(d.words[1], 0x0490_0000);
+        assert_eq!(d.words[8], 3);
+        assert_eq!(d.words[16], (6u64 << 32) | 15u64);
+        assert_eq!(d.words[32], 4);
+        assert_eq!(d.words[33], 0xb2a2_8080);
+        assert_eq!(d.words[34], 24);
+        assert!(scm_assign::build(0xb2a2_8000, 0x86b0_0000, 0, 3, &[(15, 6)]).is_none());
+
+        // Verify 47-phdr ELF32 MDT parsing (matches live PJD110 modem.mdt span 0x0e20_0000).
+        let mut mdt = vec![0u8; 52 + 47 * 32];
+        mdt[0..4].copy_from_slice(b"\x7fELF");
+        mdt[4] = 1;
+        mdt[28..32].copy_from_slice(&52u32.to_le_bytes());
+        mdt[42..44].copy_from_slice(&32u16.to_le_bytes());
+        mdt[44..46].copy_from_slice(&47u16.to_le_bytes());
+        let put_ph = |b: &mut [u8], idx: usize, ty: u32, pa: u32, fsz: u32, msz: u32, fl: u32| {
+            let o = 52 + idx * 32;
+            b[o..o + 4].copy_from_slice(&ty.to_le_bytes());
+            b[o + 12..o + 16].copy_from_slice(&pa.to_le_bytes());
+            b[o + 16..o + 20].copy_from_slice(&fsz.to_le_bytes());
+            b[o + 20..o + 24].copy_from_slice(&msz.to_le_bytes());
+            b[o + 24..o + 28].copy_from_slice(&fl.to_le_bytes());
+        };
+        put_ph(&mut mdt, 0, 0, 0, 0x614, 0, 0x0700_0000);
+        for i in 1..45usize {
+            put_ph(&mut mdt, i, 1, 0x8bc0_0000 + ((i - 1) as u32) * 0x1000, 0x800, 0x1000, 0x0800_0005);
+        }
+        put_ph(&mut mdt, 45, 1, 0x9888_9000, 0, 0x0157_7000, 0x0800_0004);
+        put_ph(&mut mdt, 46, 0, 0, 0x1e80, 0x1e80, 0x0200_0000);
+        let parsed = elf32_mdt::parse(&mdt, 0x0e20_0000).unwrap();
+        assert_eq!(parsed.count, 47);
+        assert_eq!(parsed.load_count, 45);
+        assert_eq!(parsed.min_pa, 0x8bc0_0000);
+        assert_eq!(parsed.max_pa, 0x99e0_0000);
+        assert_eq!(parsed.span, 0x0e20_0000);
     }
 }
