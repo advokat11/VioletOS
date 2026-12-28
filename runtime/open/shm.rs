@@ -1067,6 +1067,23 @@ mod imp {
                     _ => String::from("error unsupported shm query\n"),
                 },
                 Some(verb @ ("audio" | "sound")) => self.sys_audio(verb, words),
+                Some("brightness") => {
+                    use crate::protocol::{Message, EXECUTE, SCREEN_BRIGHTNESS};
+                    match words.next() {
+                        None => {
+                            let r = super::super::trusted_ui::call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX));
+                            alloc::format!("{}\n", r.arg)
+                        }
+                        Some(val) if words.next().is_none() => match val.parse::<u32>() {
+                            Ok(pct) => {
+                                let r = super::super::trusted_ui::call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, pct.min(100)));
+                                alloc::format!("{}\n", r.arg)
+                            }
+                            Err(_) => String::from("error usage: brightness [0..100]\n"),
+                        },
+                        _ => String::from("error usage: brightness [0..100]\n"),
+                    }
+                }
                 _ => String::from("error unsupported shm query\n"),
             }
         }

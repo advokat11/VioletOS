@@ -81,6 +81,8 @@ const DSI0: usize = 0x0982_3000;
 const INTF: usize = 0x0983_6000;
 #[cfg(all(waffle_beam, not(fogona_beam)))]
 const WAFFLE_INTF: usize = 0x0982_4000;
+#[cfg(all(waffle_beam, not(fogona_beam)))]
+const WAFFLE_DSI0: usize = 0x0982_5000;
 const DSI_START: usize = 0x000;
 const DSI_VM_CMD_CON: usize = 0x130;
 const DSI_VM_CMD_DATA0: usize = 0x134;
@@ -981,7 +983,7 @@ impl Board {
     /// the frame budget record, the layer, and the display engine's
     /// registers as they read now.
     fn publish(&mut self, d: &server::Display, now: u64) {
-        if !(cfg!(moto_board) || cfg!(fogona_board))
+        if !(cfg!(moto_board) || cfg!(fogona_board) || cfg!(waffle_beam))
             || (self.published_ns != 0 && now.wrapping_sub(self.published_ns) < PUBLISH_NS)
         {
             return;
@@ -1056,8 +1058,14 @@ impl Board {
             #[cfg(fogona_beam)]
             put(448, scan().code());
             #[cfg(fogona_beam)]
-            #[cfg(fogona_beam)]
             put(449, scan().regs.count_en << 16 | (mdss_r32(FG_INTF_1 + INTF_FRAME_LINE_COUNT_EN) & 0xffff));
+            #[cfg(all(waffle_beam, not(fogona_beam)))]
+            {
+                let (ver, ctrl, status) = waffle_beam::dsi_diag(WAFFLE_DSI0);
+                put(448, ver);
+                put(449, ctrl);
+                put(450, status);
+            }
         }
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
@@ -1495,7 +1503,8 @@ impl Hardware for Board {
         // screen goes off and the kept value when it comes on): what was asked is kept for the
         // status page, word 443, read over USB (`moto-package display-status`).
         let asks = (self.lit >> 16).wrapping_add(1) & 0xffff;
-        self.lit = percent.min(100) as u32 | (cfg!(moto_board) as u32) << 8 | asks << 16;
+        let driven = cfg!(moto_board) || cfg!(fogona_board) || cfg!(all(waffle_beam, not(fogona_beam)));
+        self.lit = percent.min(100) as u32 | (driven as u32) << 8 | asks << 16;
         if cfg!(fogona_board) {
             // Moto G Play 2024 (9 Dec): every panel the stock dtbo lists for it (icnl9916c tm,
             // nt36528 csot, ili9883c txd) sets its backlight by DCS 0x51 (WRDISBV), two bytes,
@@ -1508,9 +1517,17 @@ impl Hardware for Board {
             self.lit_dsi = fg_dcs_brightness(percent.min(100) as u32);
             return;
         }
+        #[cfg(all(waffle_beam, not(fogona_beam)))]
+        {
+            self.lit_dsi = waffle_beam::dcs_brightness(WAFFLE_DSI0, percent.min(100) as u32);
+            return;
+        }
+        #[cfg(not(all(waffle_beam, not(fogona_beam))))]
         if !cfg!(moto_board) {
             return;
         }
+        #[cfg(not(all(waffle_beam, not(fogona_beam))))]
+        {
         let p = (percent.min(100)) as u32;
         let lvl = (p * PANEL_MAX_BRIGHTNESS + 50) / 100;
         let hi = (lvl >> 8) & 0x07;
@@ -1530,6 +1547,7 @@ impl Hardware for Board {
             ((DSI0 + DSI_START) as *mut u32).write_volatile(start | DSI_VM_CMD_START);
             #[cfg(target_arch = "aarch64")]
             core::arch::asm!("dsb sy");
+        }
         }
     }
     fn scanout_double_buffered(&self) -> bool {

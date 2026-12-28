@@ -356,9 +356,235 @@ impl WaffleScanner {
     }
 }
 
+/// OnePlus 12 (SM8650) DSI0 (`0x0ae9_4000`, DSI 6G v2.8) register offsets
+/// from YAAP `dsi_ctrl_reg.h` for zero-DMA TPG-FIFO DCS `0x51` (WRDISBV) backlight.
+pub const DSI0_PA: u32 = 0x0ae9_4000;
+pub const DSI_HW_VERSION: usize = 0x0000;
+pub const DSI_CTRL: usize = 0x0004;
+pub const DSI_STATUS: usize = 0x0008;
+pub const DSI_COMMAND_MODE_DMA_CTRL: usize = 0x003c;
+pub const DSI_DMA_CMD_LENGTH: usize = 0x004c;
+pub const DSI_ACK_ERR_STATUS: usize = 0x0068;
+pub const DSI_TRIG_CTRL: usize = 0x0084;
+pub const DSI_CMD_MODE_DMA_SW_TRIGGER: usize = 0x0090;
+pub const DSI_INT_CTRL: usize = 0x0110;
+pub const DSI_TEST_PATTERN_GEN_CTRL: usize = 0x015c;
+pub const DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL: usize = 0x017c;
+pub const DSI_TPG_DMA_FIFO_RESET: usize = 0x01ec;
+
+/// AA545 P 3 A0005 OLED panel backlight bounds from live PJD110 DT & dmesg:
+/// `qcom,mdss-dsi-bl-min-level = 1`, `brightness_normal_max_level = 3332 (0x0d04)`,
+/// `qcom,mdss-dsi-bl-inverted-dbv` (MSB first).
+pub const AA545_BL_MIN: u32 = 1;
+pub const AA545_BL_NORMAL_MAX: u32 = 3332;
+
+/// Maps brightness percentage `0..=100` to AA545 DBV (`0` = OLED off, `1..=3332`).
+#[inline]
+pub const fn aa545_bl_level(percent: u32) -> u32 {
+    if percent == 0 {
+        0
+    } else {
+        let p = if percent > 100 { 100 } else { percent };
+        let lvl = AA545_BL_MIN + (p * (AA545_BL_NORMAL_MAX - AA545_BL_MIN) + 50) / 100;
+        if lvl > AA545_BL_NORMAL_MAX {
+            AA545_BL_NORMAL_MAX
+        } else {
+            lvl
+        }
+    }
+}
+
+/// Builds the 2-dword MSM embedded-mode DSI packet for DCS Long Write (`0x39`)
+/// `0x51` (WRDISBV) with 2-byte big-endian DBV (`bl_inverted_dbv`).
+#[inline]
+pub const fn dcs_wrdisbv_packet(lvl: u32) -> [u32; 2] {
+    let w0 = 3u32 | (0x39u32 << 16) | (0xc0u32 << 24);
+    let hi = (lvl >> 8) & 0xff;
+    let lo = lvl & 0xff;
+    let w1 = 0x51u32 | (hi << 8) | (lo << 16) | (0xffu32 << 24);
+    [w0, w1]
+}
+
+/// Pure register-level SM8650 DSI0 TPG-FIFO DCS `0x51` transfer (zero DMA / zero SMMU).
+/// Matches YAAP `dsi_ctrl_hw_cmn_kickoff_fifo_command` + `dsi_ctrl_hw_cmn_reset_cmd_fifo`.
+/// Returns `lvl | (sent << 12) | (done << 13) | (ack << 16)`.
+pub fn dsi_fifo_send_dcs_brightness(
+    percent: u32,
+    r: &mut impl FnMut(usize) -> u32,
+    w: &mut impl FnMut(usize, u32),
+) -> u32 {
+    let ver = r(DSI_HW_VERSION);
+    let ctrl = r(DSI_CTRL);
+    if ver == 0 || ver == 0xffff_ffff || (ctrl & 1) == 0 {
+        return 0;
+    }
+    // Wait briefly for CMD_MODE_ENGINE_BUSY | CMD_MODE_DMA_BUSY | CMD_MODE_MDP_BUSY to clear.
+    let mut idle = false;
+    for _ in 0..100_000 {
+        if (r(DSI_STATUS) & 0x7) == 0 {
+            idle = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !idle {
+        return (aa545_bl_level(percent) & 0xfff) | (0xeeee << 16);
+    }
+
+    let lvl = aa545_bl_level(percent);
+    let [w0, w1] = dcs_wrdisbv_packet(lvl);
+
+    let trig = r(DSI_TRIG_CTRL);
+    let dma = r(DSI_COMMAND_MODE_DMA_CTRL);
+    let ic = r(DSI_INT_CTRL);
+
+    // Clear stale CMD_MODE_DMA_DONE (bit 0) while preserving interrupt enable bits.
+    w(DSI_INT_CTRL, (ic & 0x0222_0202) | 1);
+    // Ensure controller + command mode engine enabled.
+    w(DSI_CTRL, ctrl | (1 << 2) | 1);
+    // Software DMA trigger (bits 2:0 = 4), keeping MDP trigger (bits 6:4) and TE (bit 31).
+    w(DSI_TRIG_CTRL, (trig & !7) | 4);
+    // Reset TPG DMA FIFO cleanly before loading.
+    w(DSI_TEST_PATTERN_GEN_CTRL, 0);
+    w(DSI_TPG_DMA_FIFO_RESET, 1);
+    let _ = r(DSI_TPG_DMA_FIFO_RESET);
+    w(DSI_TPG_DMA_FIFO_RESET, 0);
+    // Select CMD_DMA_TPG_EN (bit 1) | TPG_DMA_FIFO_MODE (bit 2) | custom FIFO pattern (3 << 16).
+    w(DSI_TEST_PATTERN_GEN_CTRL, (1 << 1) | (1 << 2) | (3 << 16));
+    // Load the 2-dword embedded packet (even dword count, no trailing 0 dword needed).
+    w(DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, w0);
+    w(DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, w1);
+    // Embedded mode (bit 28), master (bit 30), high-speed (bit 26 = 0), no broadcast (bit 31 = 0).
+    let dma_cfg = (dma & !((1 << 31) | (1 << 26) | (1 << 29) | (1 << 24))) | (1 << 30) | (1 << 28);
+    w(DSI_COMMAND_MODE_DMA_CTRL, dma_cfg);
+    w(DSI_DMA_CMD_LENGTH, 8);
+    w(DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
+
+    let mut done = false;
+    for _ in 0..80_000 {
+        if (r(DSI_INT_CTRL) & 1) != 0 {
+            done = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let ack = r(DSI_ACK_ERR_STATUS);
+    let ic2 = r(DSI_INT_CTRL);
+    w(DSI_INT_CTRL, (ic2 & 0x0222_0202) | 1);
+    // Disable TPG and reset FIFO so MDP/controller returns to clean bootloader state.
+    w(DSI_TEST_PATTERN_GEN_CTRL, 0);
+    w(DSI_TPG_DMA_FIFO_RESET, 1);
+    let _ = r(DSI_TPG_DMA_FIFO_RESET);
+    w(DSI_TPG_DMA_FIFO_RESET, 0);
+    w(DSI_COMMAND_MODE_DMA_CTRL, dma);
+    w(DSI_TRIG_CTRL, trig);
+    w(DSI_CTRL, ctrl);
+
+    (lvl & 0xfff) | (1 << 12) | (u32::from(done) << 13) | ((ack & 0xffff) << 16)
+}
+
+/// Live MMIO wrapper for `services/display/process.rs` on OnePlus 12 (`WAFFLE_DSI0`).
+pub fn dcs_brightness(dsi0_base: usize, percent: u32) -> u32 {
+    let mut r = |off: usize| unsafe { ((dsi0_base + off) as *const u32).read_volatile() };
+    let mut w = |off: usize, val: u32| unsafe {
+        ((dsi0_base + off) as *mut u32).write_volatile(val);
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    };
+    dsi_fifo_send_dcs_brightness(percent, &mut r, &mut w)
+}
+
+/// Read-only live diagnostic snapshot of `DSI0` (`HW_VERSION`, `CTRL`, `STATUS`).
+pub fn dsi_diag(dsi0_base: usize) -> (u32, u32, u32) {
+    unsafe {
+        (
+            ((dsi0_base + DSI_HW_VERSION) as *const u32).read_volatile(),
+            ((dsi0_base + DSI_CTRL) as *const u32).read_volatile(),
+            ((dsi0_base + DSI_STATUS) as *const u32).read_volatile(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aa545_brightness_scaling_and_packet() {
+        assert_eq!(aa545_bl_level(0), 0);
+        assert_eq!(aa545_bl_level(1), 34);
+        assert_eq!(aa545_bl_level(50), 1667);
+        assert_eq!(aa545_bl_level(100), AA545_BL_NORMAL_MAX);
+        assert_eq!(aa545_bl_level(250), AA545_BL_NORMAL_MAX);
+        assert_eq!(dcs_wrdisbv_packet(0x0599), [0xc039_0003, 0xff99_0551]);
+        assert_eq!(dcs_wrdisbv_packet(0x0000), [0xc039_0003, 0xff00_0051]);
+    }
+
+    #[test]
+    fn dsi_fifo_dcs_brightness_writes_and_restores() {
+        use core::cell::Cell;
+        let ctrl = Cell::new(0x0000_01f5u32);
+        let trig = Cell::new(0x8000_0040u32);
+        let dma = Cell::new(0x4000_0000u32);
+        let int_ctrl = Cell::new(0x0002_0000u32);
+        let tpg = Cell::new(0u32);
+        let len = Cell::new(0u32);
+        let fifo = [Cell::new(0u32), Cell::new(0u32), Cell::new(0u32), Cell::new(0u32)];
+        let fifo_n = Cell::new(0usize);
+        let triggered = Cell::new(false);
+        let mut r = |off: usize| -> u32 {
+            match off {
+                DSI_HW_VERSION => 0x2008_0000,
+                DSI_CTRL => ctrl.get(),
+                DSI_STATUS => 0,
+                DSI_TRIG_CTRL => trig.get(),
+                DSI_COMMAND_MODE_DMA_CTRL => dma.get(),
+                DSI_INT_CTRL => int_ctrl.get(),
+                DSI_ACK_ERR_STATUS => 0,
+                DSI_TPG_DMA_FIFO_RESET => 0,
+                _ => 0,
+            }
+        };
+        let mut w = |off: usize, val: u32| match off {
+            DSI_CTRL => ctrl.set(val),
+            DSI_TRIG_CTRL => trig.set(val),
+            DSI_COMMAND_MODE_DMA_CTRL => dma.set(val),
+            DSI_INT_CTRL => {
+                let mut cur = int_ctrl.get();
+                if val & 1 != 0 {
+                    cur &= !1;
+                }
+                int_ctrl.set((cur & 1) | (val & 0x0222_0202));
+            }
+            DSI_TEST_PATTERN_GEN_CTRL => tpg.set(val),
+            DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL => {
+                let idx = fifo_n.get();
+                fifo[idx].set(val);
+                fifo_n.set(idx + 1);
+            }
+            DSI_DMA_CMD_LENGTH => len.set(val),
+            DSI_CMD_MODE_DMA_SW_TRIGGER => {
+                assert_eq!(val, 1);
+                assert_eq!(tpg.get(), 0x0003_0006);
+                assert_eq!(len.get(), 8);
+                assert_eq!(fifo_n.get(), 2);
+                triggered.set(true);
+                int_ctrl.set(int_ctrl.get() | 1);
+            }
+            _ => {}
+        };
+        let res = dsi_fifo_send_dcs_brightness(50, &mut r, &mut w);
+        assert!(triggered.get());
+        assert_eq!(fifo[0].get(), 0xc039_0003);
+        assert_eq!(fifo[1].get(), dcs_wrdisbv_packet(1667)[1]);
+        assert_eq!(res, (1667 & 0xfff) | (1 << 12) | (1 << 13));
+        // Original controller registers restored cleanly.
+        assert_eq!(ctrl.get(), 0x0000_01f5);
+        assert_eq!(trig.get(), 0x8000_0040);
+        assert_eq!(dma.get(), 0x4000_0000);
+        assert_eq!(tpg.get(), 0);
+        assert_eq!(int_ctrl.get(), 0x0002_0000);
+    }
 
     const VTOTAL: u32 = 3745;
     const PERIOD_NS: u64 = 8_285_500; // ~120.69 Hz

@@ -1163,8 +1163,9 @@ static struct device_page devices[] = {
     {USB_DIAG, 0x0a60c000, 0x0a60c000, 0}, {USB_DIAG, 0x0a6f8000, 0x0a6f8000, 0},
 #endif
 #ifdef WAFFLE_BEAM
-    // OnePlus 12: MDSS INTF_1 (read-only beam counter for DISPLAY & OPEN_RT).
+    // OnePlus 12: MDSS INTF_1 (RO beam counter) and DSI0 (RW FIFO DCS 0x51 brightness).
     {DISPLAY, 0x0ae36000, 0x09824000, 0},
+    {DISPLAY, 0x0ae94000, 0x09825000, 0},
 #endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: TSENS0..2 TM, SPMI v7 core/cnfg/obsrvr/chnls (targets/oneplus-12/power.rs).

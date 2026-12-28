@@ -24,7 +24,7 @@ static inline seL4_Word board_pa(seL4_Word pa) {
     if(pa==0x0011e000 || pa==0x00123000 || pa==0x00898000) return pa; // GCC wrap2_s6/core, QUPv3 SE14 BT UART
 #endif
 #ifdef WAFFLE_BEAM
-    if(pa==0x0ae36000) return pa; // MDSS INTF_1 (RO beam counter)
+    if(pa==0x0ae36000 || pa==0x0ae94000) return pa; // MDSS INTF_1 (RO beam counter), DSI0 (DCS 0x51 brightness)
 #endif
 #ifdef WAFFLE_UFS
     if(pa==0x01d84000 || pa==0x15000000 || pa==0x15001000 || pa==0x15080000) return pa; // UFSHC, apps-smmu GR0/GR1/CB0

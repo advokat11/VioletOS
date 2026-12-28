@@ -35,6 +35,7 @@ enum {
   WAFFLE_AUDIO_CTRL_AUDIO_VA = 0x09040000u,
   WAFFLE_AUDIO_PCM_AUDIO_VA = 0x09050000u,
   WAFFLE_AUDIO_DIAG_USB_VA = 0x49190000u,
+  WAFFLE_DISPLAY_DIAG_USB_VA = 0x49191000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
 
@@ -306,6 +307,14 @@ static inline void waffle_wlan_init(void) {
 #endif
 #ifdef WAFFLE_BEAM
 static inline void waffle_beam_init(void) {
+  if (procs[DISPLAY].task.pd) {
+    seL4_CPtr disp_status = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(disp_status, &procs[DISPLAY].task, 0x09811000u, seL4_AllRights);
+#ifdef WAFFLE_USB
+    if (procs[USB_DIAG].task.pd)
+      map_shared(disp_status, &procs[USB_DIAG].task, WAFFLE_DISPLAY_DIAG_USB_VA, seL4_CanRead);
+#endif
+  }
   if (!procs[OPEN_RT].task.pd) return;
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     struct device_page d = devices[i];
