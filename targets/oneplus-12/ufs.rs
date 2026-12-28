@@ -25,6 +25,7 @@ const UFSHC_VA: usize = 0x0c10_0000; // PA 0x01d8_4000 (4 KiB RW)
 const SMMU_GR0_VA: usize = 0x0c10_1000; // PA 0x1500_0000 (4 KiB RW: IDR, CR, SMR, S2CR)
 const SMMU_GR1_VA: usize = 0x0c10_2000; // PA 0x1500_1000 (4 KiB RW: CBAR, CBA2R)
 const SMMU_CB0_VA: usize = 0x0c10_3000; // PA 0x1508_0000 (4 KiB RW: CB=0)
+const SMMU_CB41_VA: usize = 0x0c10_8000; // PA 0x150a_9000 (4 KiB RW: CB=41, FastRPC sensorspd)
 const DIAG_VA: usize = 0x0c10_4000; // shared RW to STORAGE, RO to USB_DIAG @ 0x4912_6000
 const DMA_VA: usize = 0x0c20_0000; // PA 0xb200_0000 (2 MiB RW, cacheable + dc civac)
 const DMA_PA: u32 = 0xb200_0000;
@@ -1478,6 +1479,15 @@ mod hw {
     const QMP_VA: usize = 0x0c10_6000;
     const SMEM_VA: usize = 0x0cc0_0000;
     const PAS_META_VA: usize = 0x0ce0_0000; // PA 0xb2a0_0000..0xb2b0_0000 (1 MiB uncached AP RAM)
+    const FASTRPC_PT_OFF: usize = 0x0002_0000; // L1/L2/L3 (12 KiB) at PA 0xb2a2_0000
+    const FASTRPC_PT_PA: u64 = 0xb2a2_0000;
+    const FASTRPC_DMA_OFF: usize = 0x0004_0000; // 256 KiB DMA + VFS arena at PA 0xb2a4_0000
+    const FASTRPC_DMA_PA: u64 = 0xb2a4_0000;
+    const FASTRPC_DMA_BYTES: usize = 0x0004_0000;
+    const FASTRPC_CB: usize = 41;
+    const PCIE_RESERVED_SMR_SLOT: usize = 100;
+    const FASTRPC_SMR_VAL_A: u32 = 0x8080_1004; // SID 0x1004, mask 0x80
+    const FASTRPC_SMR_VAL_B: u32 = 0x8020_1044; // SID 0x1044, mask 0x20
 
     const DTB_META_OFF: usize = 0x0000_0000;
     const DTB_META_PA: u64 = 0xb2a0_0000;
@@ -1676,8 +1686,10 @@ mod hw {
 
         let desc_off = smem_alloc_item(poff, psize, 478, 32)?;
         let tx_off = smem_alloc_item(poff, psize, 479, 16384)?;
+        let smp_off = smem_publish_smp2p(poff, psize)?;
         adiag(22, desc_off as u32);
         adiag(23, tx_off as u32);
+        adiag(24, smp_off as u32);
         Ok(())
     }
 
@@ -1737,6 +1749,36 @@ mod hw {
         Ok(poff + free_u + 16)
     }
 
+    fn smem_publish_smp2p(poff: usize, psize: usize) -> Result<usize, u32> {
+        let smp_off = smem_alloc_item(poff, psize, 429, 340)?;
+        let base = SMEM_VA + smp_off;
+        wr(base + 0 * 4, 0);
+        wr(base + 1 * 4, 0);
+        wr(base + 2 * 4, 2u32 << 16); // remote_pid=2 (ADSP), local_pid=0 (APPS)
+        wr(base + 3 * 4, (2u32 << 16) | 16u32); // valid_entries=2, total_entries=16
+        wr(base + 4 * 4, 0);
+        // Entry 0: "master-kernel" = 0
+        wr(base + 5 * 4, 0x7473_616d);
+        wr(base + 6 * 4, 0x6b2d_7265);
+        wr(base + 7 * 4, 0x656e_7265);
+        wr(base + 8 * 4, 0x0000_006c);
+        wr(base + 9 * 4, 0);
+        // Entry 1: "sleepstate" = BIT(12) PROC_AWAKE
+        wr(base + 10 * 4, 0x6565_6c73);
+        wr(base + 11 * 4, 0x6174_7370);
+        wr(base + 12 * 4, 0x0000_6574);
+        wr(base + 13 * 4, 0);
+        wr(base + 14 * 4, 1u32 << 12);
+        dsb();
+        wr(base + 0 * 4, 0x504d_5324); // "$SMP"
+        dsb();
+        wr(base + 1 * 4, (1u32 << 8) | 1u32); // version=1, features=SMP2P_FEATURE_SSR_ACK(1)
+        dsb();
+        wr(IPCC_VA + 0x0c, (3u32 << 16) | 2u32); // IPCC client=3 (LPASS), sig=2 (SMP2P)
+        dsb();
+        Ok(smp_off)
+    }
+
     fn format_seg_name(prefix: &[u8], idx: u8, out: &mut [u8; 16]) -> usize {
         let mut n = 0usize;
         for &c in prefix {
@@ -1748,6 +1790,121 @@ mod hw {
         out[n + 2] = b'0' + (idx / 10);
         out[n + 3] = b'0' + (idx % 10);
         n + 4
+    }
+
+    fn setup_fastrpc_smmu_cb41(zero_dma: bool) {
+        let idr0 = rd(SMMU_GR0_VA + 0x020);
+        let idr1 = rd(SMMU_GR0_VA + 0x024);
+        adiag(156, idr1);
+        adiag(159, idr0);
+        let nsmr = (idr0 & 0xff).min(128) as usize;
+        if nsmr < 4 {
+            adiag(160, 0x4101);
+            return;
+        }
+        let mut slot_a: Option<usize> = None;
+        let mut slot_b: Option<usize> = None;
+        for i in 0..nsmr {
+            let smr = rd(SMMU_GR0_VA + 0x800 + 4 * i);
+            if smr == FASTRPC_SMR_VAL_A {
+                slot_a = Some(i);
+            } else if smr == FASTRPC_SMR_VAL_B {
+                slot_b = Some(i);
+            } else if smr & (1 << 31) != 0 {
+                let mask = (smr >> 16) & 0x7fff;
+                let id = smr & 0x7fff;
+                if ((id ^ 0x1004) & !mask & 0x7fff) == 0 || ((id ^ 0x1044) & !mask & 0x7fff) == 0 {
+                    adiag(160, 0x4103);
+                    adiag(161, i as u32);
+                    adiag(162, smr);
+                    return;
+                }
+            }
+        }
+        if slot_a.is_none() || slot_b.is_none() {
+            for i in (1..nsmr).rev() {
+                if i == PCIE_RESERVED_SMR_SLOT || slot_a == Some(i) || slot_b == Some(i) {
+                    continue;
+                }
+                if rd(SMMU_GR0_VA + 0x800 + 4 * i) & (1 << 31) == 0 {
+                    if slot_a.is_none() {
+                        slot_a = Some(i);
+                    } else if slot_b.is_none() {
+                        slot_b = Some(i);
+                    }
+                    if slot_a.is_some() && slot_b.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let (Some(slot_a), Some(slot_b)) = (slot_a, slot_b) else {
+            adiag(160, 0x4102);
+            adiag(161, nsmr as u32);
+            return;
+        };
+
+        // Build 3-level Stage-1 tables mapping IOVA 0x8000_0000..0x8004_0000 -> PA 0xb2a4_0000..0xb2a8_0000.
+        let l1_va = PAS_META_VA + FASTRPC_PT_OFF;
+        let l2_va = l1_va + 4096;
+        let l3_va = l2_va + 4096;
+        civac(l1_va, 12288);
+        if zero_dma {
+            civac(PAS_META_VA + FASTRPC_DMA_OFF, FASTRPC_DMA_BYTES);
+        }
+        zero_uncached(l1_va, 12288);
+        unsafe {
+            let l1 = l1_va as *mut u64;
+            let l2 = l2_va as *mut u64;
+            let l3 = l3_va as *mut u64;
+            write_volatile(l1.add(2), (FASTRPC_PT_PA + 4096) | 3); // (0x8000_0000 >> 30) & 3 == 2
+            write_volatile(l2.add(0), (FASTRPC_PT_PA + 8192) | 3); // (0x8000_0000 >> 21) & 511 == 0
+            for p in 0..64usize {
+                let pa = FASTRPC_DMA_PA + (p as u64) * 4096;
+                // UXN|PXN (3<<53), AF(10), SH=IS(9:8=3), AP=RW(7:6=1), AttrIdx=0 (NC), Valid L3 page (1:0=3)
+                write_volatile(l3.add(p), pa | (3u64 << 53) | 0x743);
+            }
+        }
+        if zero_dma {
+            zero_uncached(PAS_META_VA + FASTRPC_DMA_OFF, FASTRPC_DMA_BYTES);
+        }
+        dsb();
+
+        wr(SMMU_CB41_VA + 0x000, 0);
+        dsb();
+        wr(SMMU_GR1_VA + 0x800 + 4 * FASTRPC_CB, 1); // CBA2R[41]: VA64
+        wr(SMMU_GR1_VA + 4 * FASTRPC_CB, 0x1f000); // CBAR[41]: S1 with S2 bypass
+        wr(SMMU_CB41_VA + 0x010, (7 << 15) | 2); // TCR2
+        wr(SMMU_CB41_VA + 0x030, (1 << 23) | (3 << 12) | 32); // TCR: T0SZ=32, SH0=IS, EPD1=1
+        wr(SMMU_CB41_VA + 0x020, FASTRPC_PT_PA as u32); // TTBR0_LO
+        wr(SMMU_CB41_VA + 0x024, (FASTRPC_PT_PA >> 32) as u32); // TTBR0_HI
+        wr(SMMU_CB41_VA + 0x028, 0);
+        wr(SMMU_CB41_VA + 0x02c, 0);
+        wr(SMMU_CB41_VA + 0x038, 0x44); // MAIR0: AttrIdx 0 = Normal Non-Cacheable
+        wr(SMMU_CB41_VA + 0x03c, 0);
+        wr(SMMU_CB41_VA + 0x058, 0xffff_ffff); // Clear FSR
+        wr(SMMU_CB41_VA + 0x618, 0); // TLBIALL
+        wr(SMMU_CB41_VA + 0x7f0, 0); // TLBSYNC
+        let t0 = counter();
+        let timeout = freq() / 10;
+        while rd(SMMU_CB41_VA + 0x7f4) & 1 != 0 {
+            if counter().wrapping_sub(t0) > timeout {
+                break;
+            }
+        }
+        dsb();
+        wr(SMMU_CB41_VA + 0x000, (1 << 12) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 1) | 1);
+        dsb();
+        wr(SMMU_GR0_VA + 0xc00 + 4 * slot_a, FASTRPC_CB as u32);
+        wr(SMMU_GR0_VA + 0x800 + 4 * slot_a, FASTRPC_SMR_VAL_A);
+        wr(SMMU_GR0_VA + 0xc00 + 4 * slot_b, FASTRPC_CB as u32);
+        wr(SMMU_GR0_VA + 0x800 + 4 * slot_b, FASTRPC_SMR_VAL_B);
+        dsb();
+        adiag(158, (slot_a as u32) | ((slot_b as u32) << 16));
+        adiag(160, 1);
+        adiag(161, rd(SMMU_CB41_VA + 0x000));
+        adiag(162, rd(SMMU_GR0_VA + 0x800 + 4 * slot_a));
+        adiag(163, rd(SMMU_GR0_VA + 0x800 + 4 * slot_b));
     }
 
     fn adsp_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
@@ -1779,6 +1936,10 @@ mod hw {
                         {
                             if let Some((_, rx_sz)) = smem_find_item(poff, psize, 480) {
                                 if rx_sz >= 4096 {
+                                    setup_fastrpc_smmu_cb41(false);
+                                    if let Ok(smp_off) = smem_publish_smp2p(poff, psize) {
+                                        adiag(24, smp_off as u32);
+                                    }
                                     adiag(19, 1);
                                     adiag(20, poff as u32);
                                     adiag(21, psize as u32);
@@ -1800,6 +1961,9 @@ mod hw {
                 }
             }
         }
+
+        // Cold boot: program FastRPC SMMU CB=41 before releasing ADSP.
+        setup_fastrpc_smmu_cb41(true);
 
         // 1. Check PAS availability.
         let (mut r1, mut r2, mut r3) = (0u64, 0u64, 0u64);

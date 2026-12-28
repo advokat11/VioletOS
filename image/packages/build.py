@@ -284,7 +284,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None, ufs_probe=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, power_objects=(), radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None, ufs_probe=None):
     coherent_shot = os.environ.get("VIOLET_USB_COHERENT_SHOT") == "1"
     if coherent_shot and (os.environ.get("VIOLET_RELEASE") != "0" or target != "fogona"):
         raise SystemExit("Coherent USB screenshots require a private Fogona development image")
@@ -694,6 +694,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         extra_hashes = []
         if target == "moto" and name == "touch":
             extra_hashes.append(cas.sha256_file(out / "touch-assets.bin"))
+        extra_hashes.extend(cas.sha256_file(o) for o in (power_objects if name == "power" else ()))
         extra_hashes.extend(cas.sha256_file(o) for o in (radio_objects if name == "radio" else ()) )
         extra_hashes.extend(cas.sha256_file(o) for o in (fingerprint_objects if name == "fingerprint" else ()))
         extra_hashes.extend(cas.sha256_file(v) for v in modules.values())
@@ -837,6 +838,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 run([*common_mapped, "-I", repo / "build/sel4/bearssl-0.6/inc", "-I", repo / "services/radio/freestanding",
                      "-c", board / "eap_tls_bearssl.c", "-o", eap_tls], env=env_snapshot)
                 tls_objects.append(eap_tls)
+            if name == "power":
+                tls_objects.extend(power_objects)
             if name == "radio":
                 tls_objects.extend(radio_objects)
             if name == "fingerprint":

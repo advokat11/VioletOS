@@ -724,6 +724,14 @@ impl Hardware {
         self.motor.player.playing()
     }
 
+    pub fn adsp_tick(&mut self, now_ms: u64) {
+        adsp::poll(now_ms);
+    }
+
+    pub fn adsp_wake_ms(&self) -> Option<u64> {
+        adsp::wake_ms()
+    }
+
     pub fn motor_status(&self) -> Message {
         let mut r = Message::result(u32::from(self.motor.ready));
         r.arg = self.motor.plays;
@@ -792,6 +800,10 @@ impl Board for Hardware {
     fn screen_peripherals(&mut self, _: bool) {}
 
     fn publish(&mut self, _: &Snapshot) {}
+
+    fn accel_sample(&mut self) -> Option<crate::process::policy::AccelSample> {
+        adsp::accel_sample()
+    }
 }
 
 #[cfg(test)]

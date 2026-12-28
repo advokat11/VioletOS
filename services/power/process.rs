@@ -238,6 +238,11 @@ pub fn run() -> ! {
             // While a pattern plays, only its next step (the governors wait
             // for its end, below: their deadline would only wake Power for
             // nothing, again and again once it is due).
+            #[cfg(waffle_power)]
+            let next = match (next, board.adsp_wake_ms()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             #[cfg(any(fogona_power, waffle_power))]
             let next = board.motor_wake_ms(now_us()).or(next);
             if let Some(ms) = next {
@@ -264,6 +269,10 @@ pub fn run() -> ! {
         #[cfg(not(any(fogona_power, waffle_power)))]
         let playing = false;
         let now = now_ms();
+        #[cfg(waffle_power)]
+        if !playing {
+            board.adsp_tick(now);
+        }
         if !playing || now.saturating_sub(governed) >= 250 {
             manager.tick(&mut board, now);
             governed = now;

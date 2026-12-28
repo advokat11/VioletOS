@@ -258,9 +258,19 @@ def main():
               REPO / "targets/qemu/fixture.c", loader / "strings.c", *([] if a.qemu else [HERE / "poweroff.c", HERE / "adsp_smc.c"])):
         shims.append(out / f"component-{s.name}.o")
         run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
+    power_objs = []
+    if not a.qemu:
+        moto_dir = REPO / "targets/moto-g-play-2024"
+        for src_c, obj_name in ((moto_dir / "ssc_wire.c", "waffle_ssc_wire.o"),
+                                (HERE / "fastrpc_vfs.c", "waffle_fastrpc_vfs.o")):
+            obj_p = out / obj_name
+            run([*common, "-mgeneral-regs-only", "-std=gnu11", "-I", moto_dir, "-I", HERE,
+                 "-c", src_c, "-o", obj_p])
+            power_objs.append(obj_p)
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",
                         touch_backend=None if a.qemu else HERE / "touch.rs",
                         power_backend=None if a.qemu else HERE / "power.rs",
+                        power_objects=power_objs,
                         radio_backend=HERE / "radio.rs" if wlan_ok else None,
                         radio_objects=radio_objs,
                         ufs_probe=None if a.qemu else HERE / "ufs.rs")

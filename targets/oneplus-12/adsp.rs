@@ -13,6 +13,12 @@ const ADSP_DIAG_VA: usize = 0x0905_2000;
 #[cfg(not(test))]
 const IPCC_VA: usize = 0x0905_1000;
 #[cfg(not(test))]
+const ADSP_CB41_VA: usize = 0x0905_3000;
+#[cfg(not(test))]
+const FASTRPC_VA_BASE: usize = 0x09a4_0000; // PA 0xb2a4_0000..0xb2a8_0000 (256 KiB uncached RW)
+#[cfg(not(test))]
+const FASTRPC_IOVA_BASE: u64 = 0x0000_0004_8000_0000; // cb11 = 4 << 32 | IOVA 0x8000_0000
+#[cfg(not(test))]
 const SMEM_VA: usize = 0x0980_0000;
 #[cfg(not(test))]
 const POWER_DIAG_VA: usize = 0x0905_0000;
@@ -26,6 +32,7 @@ pub const IPCC_REG_RECV_SIGNAL_CLEAR: usize = 0x1c;
 pub const IPCC_CLIENT_AOP: u32 = 0;
 pub const IPCC_CLIENT_LPASS: u32 = 3;
 pub const IPCC_SIGNAL_GLINK_SMEM: u32 = 0;
+pub const IPCC_SIGNAL_SMP2P: u32 = 2;
 pub const IPCC_NO_PENDING: u32 = 0xffff_ffff;
 
 /// Trait for strictly aligned SMEM accesses (MMIO-safe on Device memory).
@@ -246,10 +253,12 @@ pub mod glink {
 
     pub const CH_PMIC_RTR: u16 = 1;
     pub const CH_IPCRTR: u16 = 2;
+    pub const CH_FASTRPC: u16 = 3;
     pub const NAME_PMIC_RTR: &[u8] = b"PMIC_RTR_ADSP_APPS";
     pub const NAME_IPCRTR: &[u8] = b"IPCRTR";
+    pub const NAME_FASTRPC: &[u8] = b"fastrpcglink-apps-dsp";
 
-    pub const MAX_RX_PKT: usize = 2048;
+    pub const MAX_RX_PKT: usize = 4096;
     const FIFO_FULL_RESERVE: usize = 8;
     const TX_BLOCKED_RESERVE: usize = 8;
 
@@ -403,6 +412,7 @@ pub mod glink {
         pub rx_bytes: u32,
         pub pmic: ChannelState,
         pub ipcrtr: ChannelState,
+        pub fastrpc: ChannelState,
         next_local_iid: u32,
         rx_tmp: [u8; MAX_RX_PKT + 16],
         rx_pkt_buf: [u8; MAX_RX_PKT],
@@ -425,7 +435,8 @@ pub mod glink {
                 rx_bytes: 0,
                 pmic: ChannelState::new(CH_PMIC_RTR),
                 ipcrtr: ChannelState::new(CH_IPCRTR),
-                next_local_iid: 200,
+                fastrpc: ChannelState::new(CH_FASTRPC),
+                next_local_iid: 300,
                 rx_tmp: [0u8; MAX_RX_PKT + 16],
                 rx_pkt_buf: [0u8; MAX_RX_PKT],
                 tx_body: [0u8; 8 + MAX_RX_PKT],
@@ -453,10 +464,32 @@ pub mod glink {
                 rx_bytes: 0,
                 pmic: ChannelState::new(CH_PMIC_RTR),
                 ipcrtr: ChannelState::new(CH_IPCRTR),
-                next_local_iid: 200,
+                fastrpc: ChannelState::new(CH_FASTRPC),
+                next_local_iid: 300,
                 rx_tmp: [0u8; MAX_RX_PKT + 16],
                 rx_pkt_buf: [0u8; MAX_RX_PKT],
                 tx_body: [0u8; 8 + MAX_RX_PKT],
+            }
+        }
+
+        fn ch_by_lcid_mut(&mut self, lcid: u16) -> Option<&mut ChannelState> {
+            match lcid {
+                CH_PMIC_RTR => Some(&mut self.pmic),
+                CH_IPCRTR => Some(&mut self.ipcrtr),
+                CH_FASTRPC => Some(&mut self.fastrpc),
+                _ => None,
+            }
+        }
+
+        fn ch_by_rcid_mut(&mut self, rcid: u16) -> Option<(u16, &mut ChannelState)> {
+            if self.pmic.remote_open && rcid == self.pmic.rcid {
+                Some((CH_PMIC_RTR, &mut self.pmic))
+            } else if self.ipcrtr.remote_open && rcid == self.ipcrtr.rcid {
+                Some((CH_IPCRTR, &mut self.ipcrtr))
+            } else if self.fastrpc.remote_open && rcid == self.fastrpc.rcid {
+                Some((CH_FASTRPC, &mut self.fastrpc))
+            } else {
+                None
             }
         }
 
@@ -479,29 +512,24 @@ pub mod glink {
             self.rx_packets = 0;
             self.tx_packets = 0;
             self.rx_bytes = 0;
-            self.pmic.lcid = CH_PMIC_RTR;
-            self.pmic.rcid = 0;
-            self.pmic.local_open = false;
-            self.pmic.local_acked = false;
-            self.pmic.remote_open = false;
-            self.pmic.intents_sent = false;
-            self.pmic.intent_req_inflight = false;
-            self.pmic.clear_intents();
-            self.pmic.rx_len = 0;
-            self.pmic.rx_expected_left = 0;
-            self.pmic.rx_active_liid = 0;
-            self.ipcrtr.lcid = CH_IPCRTR;
-            self.ipcrtr.rcid = 0;
-            self.ipcrtr.local_open = false;
-            self.ipcrtr.local_acked = false;
-            self.ipcrtr.remote_open = false;
-            self.ipcrtr.intents_sent = false;
-            self.ipcrtr.intent_req_inflight = false;
-            self.ipcrtr.clear_intents();
-            self.ipcrtr.rx_len = 0;
-            self.ipcrtr.rx_expected_left = 0;
-            self.ipcrtr.rx_active_liid = 0;
-            self.next_local_iid = 200;
+            for (ch, lcid) in [
+                (&mut self.pmic, CH_PMIC_RTR),
+                (&mut self.ipcrtr, CH_IPCRTR),
+                (&mut self.fastrpc, CH_FASTRPC),
+            ] {
+                ch.lcid = lcid;
+                ch.rcid = 0;
+                ch.local_open = false;
+                ch.local_acked = false;
+                ch.remote_open = false;
+                ch.intents_sent = false;
+                ch.intent_req_inflight = false;
+                ch.clear_intents();
+                ch.rx_len = 0;
+                ch.rx_expected_left = 0;
+                ch.rx_active_liid = 0;
+            }
+            self.next_local_iid = 300;
         }
 
         fn rx_avail<I: GlinkIo>(&self, io: &I) -> usize {
@@ -611,10 +639,8 @@ pub mod glink {
             buf[len] = 0;
             let ok = self.tx_frame(io, CMD_OPEN, lcid, (len + 1) as u32, &buf[..len + 1]);
             if ok {
-                if lcid == CH_PMIC_RTR {
-                    self.pmic.local_open = true;
-                } else if lcid == CH_IPCRTR {
-                    self.ipcrtr.local_open = true;
+                if let Some(ch) = self.ch_by_lcid_mut(lcid) {
+                    ch.local_open = true;
                 }
             }
             ok
@@ -630,10 +656,8 @@ pub mod glink {
         pub fn request_remote_intent<I: GlinkIo>(&mut self, io: &mut I, lcid: u16, size: u32) -> bool {
             let ok = self.tx_frame(io, CMD_INTENT_REQ, lcid, size, &[]);
             if ok {
-                if lcid == CH_PMIC_RTR {
-                    self.pmic.intent_req_inflight = true;
-                } else if lcid == CH_IPCRTR {
-                    self.ipcrtr.intent_req_inflight = true;
+                if let Some(ch) = self.ch_by_lcid_mut(lcid) {
+                    ch.intent_req_inflight = true;
                 }
             }
             ok
@@ -641,7 +665,9 @@ pub mod glink {
 
         pub fn send_data<I: GlinkIo>(&mut self, io: &mut I, lcid: u16, payload: &[u8]) -> bool {
             let riid = {
-                let ch = if lcid == CH_PMIC_RTR { &mut self.pmic } else { &mut self.ipcrtr };
+                let Some(ch) = self.ch_by_lcid_mut(lcid) else {
+                    return false;
+                };
                 if !ch.is_open() {
                     return false;
                 }
@@ -661,8 +687,9 @@ pub mod glink {
             self.tx_body[8..8 + plen].copy_from_slice(&payload[..plen]);
             let total = (8 + (8 + plen) + 7) & !7;
             if self.tx_avail(io) < total {
-                let ch = if lcid == CH_PMIC_RTR { &mut self.pmic } else { &mut self.ipcrtr };
-                ch.release_intent(riid, true);
+                if let Some(ch) = self.ch_by_lcid_mut(lcid) {
+                    ch.release_intent(riid, true);
+                }
                 return false;
             }
             let mut hdr = [0u8; 8];
@@ -686,19 +713,30 @@ pub mod glink {
         }
 
         fn send_rx_intents_if_needed<I: GlinkIo>(&mut self, io: &mut I, lcid: u16) {
-            let base = if lcid == CH_PMIC_RTR { 1u32 } else { 101u32 };
+            let base = match lcid {
+                CH_PMIC_RTR => 1u32,
+                CH_IPCRTR => 101u32,
+                CH_FASTRPC => 201u32,
+                _ => return,
+            };
             let mut sent = true;
             for i in 0..4u32 {
-                if !self.advertise_intent(io, lcid, MAX_RX_PKT as u32, base + i) {
+                if !self.advertise_intent(io, lcid, 2048, base + i) {
                     sent = false;
                     break;
                 }
             }
+            if sent && lcid == CH_IPCRTR {
+                for i in 0..2u32 {
+                    if !self.advertise_intent(io, lcid, MAX_RX_PKT as u32, 105 + i) {
+                        sent = false;
+                        break;
+                    }
+                }
+            }
             if sent {
-                if lcid == CH_PMIC_RTR {
-                    self.pmic.intents_sent = true;
-                } else {
-                    self.ipcrtr.intents_sent = true;
+                if let Some(ch) = self.ch_by_lcid_mut(lcid) {
+                    ch.intents_sent = true;
                 }
             }
         }
@@ -779,13 +817,15 @@ pub mod glink {
                             self.ipcrtr.rcid = p1;
                             self.ipcrtr.remote_open = true;
                             let _ = self.tx_frame(io, CMD_OPEN_ACK, p1, 0, &[]);
+                        } else if trimmed == NAME_FASTRPC {
+                            self.fastrpc.rcid = p1;
+                            self.fastrpc.remote_open = true;
+                            let _ = self.tx_frame(io, CMD_OPEN_ACK, p1, 0, &[]);
                         }
                     }
                     CMD_OPEN_ACK => {
-                        if p1 == CH_PMIC_RTR {
-                            self.pmic.local_acked = true;
-                        } else if p1 == CH_IPCRTR {
-                            self.ipcrtr.local_acked = true;
+                        if let Some(ch) = self.ch_by_lcid_mut(p1) {
+                            ch.local_acked = true;
                         }
                     }
                     CMD_INTENT => {
@@ -794,6 +834,8 @@ pub mod glink {
                             Some(&mut self.pmic)
                         } else if self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid {
                             Some(&mut self.ipcrtr)
+                        } else if self.fastrpc.remote_open && p1 == self.fastrpc.rcid {
+                            Some(&mut self.fastrpc)
                         } else {
                             None
                         };
@@ -808,13 +850,7 @@ pub mod glink {
                     }
                     CMD_INTENT_REQ => {
                         let req_sz = p2.max(256).min(MAX_RX_PKT as u32);
-                        let lcid_opt = if self.pmic.remote_open && p1 == self.pmic.rcid {
-                            Some(CH_PMIC_RTR)
-                        } else if self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid {
-                            Some(CH_IPCRTR)
-                        } else {
-                            None
-                        };
+                        let lcid_opt = self.ch_by_rcid_mut(p1).map(|(lcid, _)| lcid);
                         if let Some(lcid) = lcid_opt {
                             let iid = self.next_local_iid;
                             self.next_local_iid = self.next_local_iid.wrapping_add(1);
@@ -823,18 +859,16 @@ pub mod glink {
                         }
                     }
                     CMD_INTENT_REQ_ACK => {
-                        if (self.pmic.remote_open && p1 == self.pmic.rcid) || p1 == CH_PMIC_RTR {
-                            self.pmic.intent_req_inflight = false;
-                        } else if (self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid) || p1 == CH_IPCRTR {
-                            self.ipcrtr.intent_req_inflight = false;
+                        if let Some((_, ch)) = self.ch_by_rcid_mut(p1) {
+                            ch.intent_req_inflight = false;
+                        } else if let Some(ch) = self.ch_by_lcid_mut(p1) {
+                            ch.intent_req_inflight = false;
                         }
                     }
                     CMD_RX_DONE | CMD_RX_DONE_REUSE => {
                         let reuse = cmd == CMD_RX_DONE_REUSE;
-                        if self.pmic.remote_open && p1 == self.pmic.rcid {
-                            self.pmic.release_intent(p2, reuse);
-                        } else if self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid {
-                            self.ipcrtr.release_intent(p2, reuse);
+                        if let Some((_, ch)) = self.ch_by_rcid_mut(p1) {
+                            ch.release_intent(p2, reuse);
                         }
                     }
                     CMD_TX_DATA | CMD_TX_DATA_CONT => {
@@ -850,6 +884,8 @@ pub mod glink {
                             Some((CH_PMIC_RTR, &mut self.pmic))
                         } else if self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid {
                             Some((CH_IPCRTR, &mut self.ipcrtr))
+                        } else if self.fastrpc.remote_open && p1 == self.fastrpc.rcid {
+                            Some((CH_FASTRPC, &mut self.fastrpc))
                         } else {
                             None
                         };
@@ -868,20 +904,25 @@ pub mod glink {
                             }
                         }
                         if let Some((lcid, liid, dlen)) = delivered {
-                            let src = if lcid == CH_PMIC_RTR { &self.pmic.rx_buf } else { &self.ipcrtr.rx_buf };
+                            let src = match lcid {
+                                CH_PMIC_RTR => &self.pmic.rx_buf,
+                                CH_IPCRTR => &self.ipcrtr.rx_buf,
+                                _ => &self.fastrpc.rx_buf,
+                            };
                             self.rx_pkt_buf[..dlen].copy_from_slice(&src[..dlen]);
-                            if lcid == CH_PMIC_RTR {
-                                self.pmic.rx_len = 0;
-                            } else {
-                                self.ipcrtr.rx_len = 0;
+                            if let Some(ch) = self.ch_by_lcid_mut(lcid) {
+                                ch.rx_len = 0;
                             }
-                            let is_pre_intent = (1..=4).contains(&liid) || (101..=104).contains(&liid);
+                            let is_pre_intent = (1..=4).contains(&liid)
+                                || (101..=106).contains(&liid)
+                                || (201..=204).contains(&liid);
+                            let orig_size = if (105..=106).contains(&liid) { MAX_RX_PKT as u32 } else { 2048u32 };
                             if is_pre_intent && self.reuse_ok {
                                 let _ = self.tx_frame(io, CMD_RX_DONE_REUSE, lcid, liid, &[]);
                             } else {
                                 let _ = self.tx_frame(io, CMD_RX_DONE, lcid, liid, &[]);
                                 if is_pre_intent {
-                                    let _ = self.advertise_intent(io, lcid, MAX_RX_PKT as u32, liid);
+                                    let _ = self.advertise_intent(io, lcid, orig_size, liid);
                                 }
                             }
                             on_msg(lcid, &self.rx_pkt_buf[..dlen]);
@@ -889,10 +930,8 @@ pub mod glink {
                     }
                     CMD_CLOSE => {
                         let _ = self.tx_frame(io, CMD_CLOSE_ACK, p1, 0, &[]);
-                        if self.pmic.remote_open && p1 == self.pmic.rcid {
-                            self.pmic.remote_open = false;
-                        } else if self.ipcrtr.remote_open && p1 == self.ipcrtr.rcid {
-                            self.ipcrtr.remote_open = false;
+                        if let Some((_, ch)) = self.ch_by_rcid_mut(p1) {
+                            ch.remote_open = false;
                         }
                     }
                     CMD_READ_NOTIF => {
@@ -908,11 +947,17 @@ pub mod glink {
                 if !self.ipcrtr.local_open {
                     self.open_channel(io, CH_IPCRTR, NAME_IPCRTR);
                 }
+                if !self.fastrpc.local_open {
+                    self.open_channel(io, CH_FASTRPC, NAME_FASTRPC);
+                }
                 if self.pmic.local_acked && !self.pmic.intents_sent {
                     self.send_rx_intents_if_needed(io, CH_PMIC_RTR);
                 }
                 if self.ipcrtr.local_acked && !self.ipcrtr.intents_sent {
                     self.send_rx_intents_if_needed(io, CH_IPCRTR);
+                }
+                if self.fastrpc.local_acked && !self.fastrpc.intents_sent {
+                    self.send_rx_intents_if_needed(io, CH_FASTRPC);
                 }
             }
         }
@@ -1068,12 +1113,31 @@ pub mod battmgr {
     }
 }
 
-/// Minimal QRTR v1 control packet builder/parser for `IPCRTR` service discovery.
+/// Minimal QRTR v1 packet builder/parser for `IPCRTR` service discovery and data.
 pub mod qrtr {
-    pub const QRTR_TYPE_NEW_SERVER: u32 = 4;
+    pub const QRTR_TYPE_DATA: u32 = 1;
     pub const QRTR_TYPE_HELLO: u32 = 2;
+    pub const QRTR_TYPE_NEW_SERVER: u32 = 4;
+    pub const QRTR_TYPE_RESUME_TX: u32 = 7;
     pub const QRTR_PORT_CTRL: u32 = 0xfffe;
     pub const SNS_CLIENT_SVC: u32 = 0x190;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct QrtrHdr<'a> {
+        pub qtype: u32,
+        pub src_node: u32,
+        pub src_port: u32,
+        pub confirm_rx: u32,
+        pub size: u32,
+        pub dst_node: u32,
+        pub dst_port: u32,
+        pub payload: &'a [u8],
+    }
+
+    #[inline]
+    fn rd32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
 
     /// Build a 56-byte QRTR v1 `HELLO` control packet.
     pub fn build_hello(local_node: u32) -> [u8; 56] {
@@ -1092,25 +1156,92 @@ pub mod qrtr {
         p
     }
 
+    /// Build a QRTR v1 packet into `out` (32-byte header + 4-byte-padded payload).
+    pub fn build_packet(
+        out: &mut [u8],
+        qtype: u32,
+        src_node: u32,
+        src_port: u32,
+        dst_node: u32,
+        dst_port: u32,
+        payload: &[u8],
+    ) -> Option<usize> {
+        let padded = (payload.len() + 3) & !3;
+        let total = 32usize.checked_add(padded)?;
+        if total > out.len() {
+            return None;
+        }
+        out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        out[4..8].copy_from_slice(&qtype.to_le_bytes());
+        out[8..12].copy_from_slice(&src_node.to_le_bytes());
+        out[12..16].copy_from_slice(&src_port.to_le_bytes());
+        out[16..20].copy_from_slice(&0u32.to_le_bytes()); // confirm_rx = 0
+        out[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&dst_node.to_le_bytes());
+        out[28..32].copy_from_slice(&dst_port.to_le_bytes());
+        out[32..32 + payload.len()].copy_from_slice(payload);
+        for b in &mut out[32 + payload.len()..total] {
+            *b = 0;
+        }
+        Some(total)
+    }
+
+    /// Build a 52-byte QRTR v1 `RESUME_TX` packet acknowledging `confirm_rx`.
+    pub fn build_resume_tx(
+        out: &mut [u8; 52],
+        src_node: u32,
+        local_port: u32,
+        dst_node: u32,
+        dst_port: u32,
+    ) -> usize {
+        let mut body = [0u8; 20];
+        body[0..4].copy_from_slice(&QRTR_TYPE_RESUME_TX.to_le_bytes());
+        body[4..8].copy_from_slice(&src_node.to_le_bytes());
+        body[8..12].copy_from_slice(&local_port.to_le_bytes());
+        build_packet(out, QRTR_TYPE_RESUME_TX, src_node, local_port, dst_node, dst_port, &body)
+            .unwrap_or(0)
+    }
+
+    /// Parse a QRTR v1 header and return a slice of its declared payload.
+    pub fn parse_header<'a>(pkt: &'a [u8]) -> Option<QrtrHdr<'a>> {
+        if pkt.len() < 32 {
+            return None;
+        }
+        if rd32(pkt, 0) != 1 {
+            return None;
+        }
+        let size = rd32(pkt, 20) as usize;
+        let end = 32usize.checked_add(size)?;
+        if end > pkt.len() {
+            return None;
+        }
+        Some(QrtrHdr {
+            qtype: rd32(pkt, 4),
+            src_node: rd32(pkt, 8),
+            src_port: rd32(pkt, 12),
+            confirm_rx: rd32(pkt, 16),
+            size: size as u32,
+            dst_node: rd32(pkt, 24),
+            dst_port: rd32(pkt, 28),
+            payload: &pkt[32..end],
+        })
+    }
+
     /// Parse a QRTR v1 `NEW_SERVER` packet into `(service, instance, node, port)`.
     pub fn parse_new_server(pkt: &[u8]) -> Option<(u32, u32, u32, u32)> {
-        if pkt.len() < 52 {
+        let h = parse_header(pkt)?;
+        if h.qtype != QRTR_TYPE_NEW_SERVER || h.payload.len() < 20 {
             return None;
         }
-        let ver = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
-        let ptype = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-        if ver != 1 || ptype != QRTR_TYPE_NEW_SERVER {
+        if rd32(h.payload, 0) != QRTR_TYPE_NEW_SERVER {
             return None;
         }
-        let cmd = u32::from_le_bytes([pkt[32], pkt[33], pkt[34], pkt[35]]);
-        if cmd != QRTR_TYPE_NEW_SERVER {
-            return None;
-        }
-        let service = u32::from_le_bytes([pkt[36], pkt[37], pkt[38], pkt[39]]);
-        let instance = u32::from_le_bytes([pkt[40], pkt[41], pkt[42], pkt[43]]);
-        let node = u32::from_le_bytes([pkt[44], pkt[45], pkt[46], pkt[47]]);
-        let port = u32::from_le_bytes([pkt[48], pkt[49], pkt[50], pkt[51]]);
-        Some((service, instance, node, port))
+        Some((
+            rd32(h.payload, 4),
+            rd32(h.payload, 8),
+            rd32(h.payload, 12),
+            rd32(h.payload, 16),
+        ))
     }
 }
 
@@ -1120,6 +1251,291 @@ pub mod qrtr {
 #[cfg(not(test))]
 mod rt {
     use super::*;
+    use crate::process::policy::AccelSample;
+
+    const FASTRPC_HANDLE_PG: u32 = 1;
+    const FASTRPC_HANDLE_LISTENER: u32 = 3;
+    const FASTRPC_SENSORS_PD: u64 = 2;
+    const SNS_PORT_SUID: u32 = 0x5001;
+    const SNS_PORT_STREAM: u32 = 0x5003;
+    const SNS_PORT_ATTR: u32 = 0x5004;
+    const LOCAL_QRTR_NODE: u32 = 1;
+    const ACCEL_RATE_25HZ_F32: u32 = 0x41c8_0000;
+    const VFS_ARENA_OFF: usize = 0x10000;
+    const VFS_ARENA_CAP: usize = 0x30000;
+    const VFS_STRUCT_SIZE: usize = 9312;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SscSuid {
+        low: u64,
+        high: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SscAccelBinding {
+        suid: SscSuid,
+        last_timestamp: u64,
+        max_age: u64,
+        bound: u32,
+        accepted: u32,
+        refused: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SscAccelSample {
+        xyz_um_s2: [i32; 3],
+        status: u32,
+        timestamp: u64,
+    }
+
+    extern "C" {
+        fn fastrpc_vfs_init(vfs: *mut u8, arena: *mut u8, arena_cap: u32);
+        fn fastrpc_vfs_handle(
+            vfs: *mut u8,
+            handle: u32,
+            sc: u32,
+            inbuf: *const u8,
+            inlen: u32,
+            outbuf: *mut u8,
+            outcap: u32,
+            outlen_used: *mut u32,
+        ) -> i32;
+        fn ssc_encode_suid_lookup_req(
+            out: *mut u8,
+            cap: usize,
+            len: *mut usize,
+            data_type: *const u8,
+            data_type_len: usize,
+            default_only: i32,
+        ) -> i32;
+        fn ssc_encode_accel_stream_req(
+            out: *mut u8,
+            cap: usize,
+            len: *mut usize,
+            suid: *const SscSuid,
+            sample_rate_f32_bits: u32,
+        ) -> i32;
+        fn ssc_decode_suid_event(
+            p: *const u8,
+            n: usize,
+            data_type: *const u8,
+            data_type_len: usize,
+            out: *mut SscSuid,
+        ) -> i32;
+        fn ssc_decode_attr_name(
+            p: *const u8,
+            n: usize,
+            name_out: *mut u8,
+            name_cap: usize,
+        ) -> i32;
+        fn ssc_accel_bind(b: *mut SscAccelBinding, suid: *const SscSuid, max_age: u64) -> i32;
+        fn ssc_decode_accel_events(
+            b: *mut SscAccelBinding,
+            p: *const u8,
+            n: usize,
+            now: u64,
+            out: *mut SscAccelSample,
+            data_events: *mut u32,
+        ) -> i32;
+        fn sns_qmi_encode_client_req(
+            out: *mut u8,
+            cap: usize,
+            txn_id: u16,
+            pb: *const u8,
+            pb_len: usize,
+        ) -> usize;
+        fn sns_qmi_decode_resp(
+            pkt: *const u8,
+            len: usize,
+            txn_id: *mut u16,
+            qmi_err: *mut u16,
+            sns_result: *mut u32,
+            client_id: *mut u64,
+        ) -> i32;
+        fn sns_qmi_decode_ind(
+            pkt: *const u8,
+            len: usize,
+            msg_id: *mut u16,
+            client_id: *mut u64,
+            pb_out: *mut *const u8,
+            pb_len: *mut usize,
+        ) -> i32;
+    }
+
+    #[repr(C, align(8))]
+    struct VfsStorage([u8; VFS_STRUCT_SIZE]);
+
+    static mut VFS: VfsStorage = VfsStorage([0u8; VFS_STRUCT_SIZE]);
+    static mut BATT_MSGS: [battmgr::ParsedMsg; 8] = [battmgr::ParsedMsg::Other; 8];
+    static mut QRTR_RX_BUF: [[u8; glink::MAX_RX_PKT]; 4] = [[0u8; glink::MAX_RX_PKT]; 4];
+    static mut QRTR_RX_LEN: [usize; 4] = [0usize; 4];
+    static mut RPC_RX_CTX: [u32; 8] = [0u32; 8];
+    static mut RPC_RX_RET: [u32; 8] = [0u32; 8];
+    static mut PB_TMP: [u8; 128] = [0u8; 128];
+    static mut QPKT_TMP: [u8; 256] = [0u8; 256];
+    static mut QRTR_TX_TMP: [u8; 320] = [0u8; 320];
+    static mut QRTR_RESUME_TMP: [u8; 52] = [0u8; 52];
+    static mut RPC_TX_TMP: [u8; 48] = [0u8; 48];
+
+    #[inline(always)]
+    fn rpc_rd32(addr: usize) -> u32 {
+        unsafe { (addr as *const u32).read_volatile() }
+    }
+    #[inline(always)]
+    fn rpc_wr32(addr: usize, v: u32) {
+        unsafe { (addr as *mut u32).write_volatile(v) };
+    }
+    #[inline(always)]
+    fn rpc_wr64(addr: usize, v: u64) {
+        rpc_wr32(addr, v as u32);
+        rpc_wr32(addr + 4, (v >> 32) as u32);
+    }
+    #[inline(always)]
+    fn rpc_zero(addr: usize, bytes: usize) {
+        let mut i = 0usize;
+        while i < bytes {
+            rpc_wr32(addr + i, 0);
+            i += 4;
+        }
+    }
+    #[inline(always)]
+    fn dsb() {
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+
+    fn rpc_pack_invoke(
+        page_off: usize,
+        sc: u32,
+        lens: &[u32],
+        in0: &[u8],
+        in1: &[u8],
+        in1_dma_off: usize,
+        out3_dma_off: usize,
+    ) -> (usize, usize) {
+        let inbufs = ((sc >> 16) & 0xff) as usize;
+        let outbufs = ((sc >> 8) & 0xff) as usize;
+        let nargs = inbufs + outbufs;
+        let va = FASTRPC_VA_BASE + page_off;
+        let iova = FASTRPC_IOVA_BASE + page_off as u64;
+        rpc_zero(va, 4096);
+
+        let list_off = 16 * nargs;
+        let pages_off = list_off + 8 * nargs;
+        let metalen = pages_off + 16 * nargs + 484;
+        let mut cur = (metalen + 127) & !127;
+        let mut out2_off = 0usize;
+        let mut out3_off = 0usize;
+
+        for k in 0..nargs {
+            let l = if k < lens.len() { lens[k] } else { 0 };
+            if l == 0 {
+                rpc_wr64(va + 16 * k, 0);
+                rpc_wr64(va + 16 * k + 8, 0);
+                rpc_wr32(va + list_off + 8 * k, 0);
+                rpc_wr32(va + list_off + 8 * k + 4, k as u32);
+                continue;
+            }
+            let ext_off = if k == 1 {
+                in1_dma_off
+            } else if k == 3 {
+                out3_dma_off
+            } else {
+                0
+            };
+            if ext_off != 0 {
+                let ext_iova = FASTRPC_IOVA_BASE + ext_off as u64;
+                let page_sz = ((l as usize + (ext_off & 4095) + 4095) & !4095) as u64;
+                rpc_wr64(va + 16 * k, ext_iova);
+                rpc_wr64(va + 16 * k + 8, u64::from(l));
+                rpc_wr32(va + list_off + 8 * k, 1);
+                rpc_wr32(va + list_off + 8 * k + 4, k as u32);
+                rpc_wr64(va + pages_off + 16 * k, ext_iova & !4095u64);
+                rpc_wr64(va + pages_off + 16 * k + 8, page_sz);
+                if k == 3 {
+                    out3_off = ext_off;
+                }
+                continue;
+            }
+            let page_sz = ((l as usize + (cur & 4095) + 4095) & !4095) as u64;
+            rpc_wr64(va + 16 * k, iova + cur as u64);
+            rpc_wr64(va + 16 * k + 8, u64::from(l));
+            rpc_wr32(va + list_off + 8 * k, 1);
+            rpc_wr32(va + list_off + 8 * k + 4, k as u32);
+            rpc_wr64(va + pages_off + 16 * k, iova + (cur & !4095) as u64);
+            rpc_wr64(va + pages_off + 16 * k + 8, page_sz);
+            let src = if k == 0 { in0 } else if k == 1 { in1 } else { &[] };
+            let n = (l as usize).min(src.len());
+            for b in 0..n {
+                unsafe { ((va + cur + b) as *mut u8).write_volatile(src[b]) };
+            }
+            if k == 2 {
+                out2_off = cur;
+            } else if k == 3 {
+                out3_off = cur;
+            }
+            cur = (cur + l as usize + 127) & !127;
+        }
+        dsb();
+        (out2_off, out3_off)
+    }
+
+    fn send_fastrpc(
+        g: &mut glink::Glink,
+        io: &mut MmioSmem,
+        pid: u32,
+        tid: u32,
+        ctx: u64,
+        handle: u32,
+        sc: u32,
+        iova: u64,
+        page_bytes: u64,
+    ) -> bool {
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(RPC_TX_TMP) };
+        buf[0..4].copy_from_slice(&pid.to_le_bytes());
+        buf[4..8].copy_from_slice(&tid.to_le_bytes());
+        buf[8..16].copy_from_slice(&ctx.to_le_bytes());
+        buf[16..20].copy_from_slice(&handle.to_le_bytes());
+        buf[20..24].copy_from_slice(&sc.to_le_bytes());
+        buf[24..32].copy_from_slice(&iova.to_le_bytes());
+        buf[32..40].copy_from_slice(&page_bytes.to_le_bytes());
+        g.send_data(io, glink::CH_FASTRPC, &buf[..40])
+    }
+
+    fn qmi_append_jumbo(qpkt: &mut [u8], qlen: usize) -> usize {
+        if qlen == 0 || qlen + 4 > qpkt.len() {
+            return qlen;
+        }
+        let blen = u16::from_le_bytes([qpkt[5], qpkt[6]]).wrapping_add(4);
+        qpkt[5..7].copy_from_slice(&blen.to_le_bytes());
+        qpkt[qlen] = 0x10; // TLV 0x10: use_jumbo_report
+        qpkt[qlen + 1] = 0x01;
+        qpkt[qlen + 2] = 0x00;
+        qpkt[qlen + 3] = 0x01;
+        qlen + 4
+    }
+
+    fn encode_attr_qmi_req(qpkt: &mut [u8], txn: u16, suid: &SscSuid) -> usize {
+        let pb = unsafe { &mut *core::ptr::addr_of_mut!(PB_TMP) };
+        let mut n = 0usize;
+        pb[n] = 0x0a; pb[n + 1] = 18; pb[n + 2] = 0x09; n += 3;
+        pb[n..n + 8].copy_from_slice(&suid.low.to_le_bytes()); n += 8;
+        pb[n] = 0x11; n += 1;
+        pb[n..n + 8].copy_from_slice(&suid.high.to_le_bytes()); n += 8;
+        pb[n..n + 5].copy_from_slice(&[0x15, 1, 0, 0, 0]); n += 5; // ATTR_REQ = 1
+        pb[n..n + 6].copy_from_slice(&[0x1a, 4, 0x08, 1, 0x10, 0]); n += 6;
+        pb[n..n + 2].copy_from_slice(&[0x22, 0]); n += 2; // empty sns_std_request
+        pb[n..n + 2].copy_from_slice(&[0x38, 1]); n += 2; // SNS_TECH_SENSORS
+        let qlen = unsafe { sns_qmi_encode_client_req(qpkt.as_mut_ptr(), qpkt.len(), txn, pb.as_ptr(), n) };
+        qmi_append_jumbo(qpkt, qlen)
+    }
+
+    #[inline]
+    fn vfs_rd32(off: usize) -> u32 {
+        unsafe { ((core::ptr::addr_of!(VFS) as usize + off) as *const u32).read_volatile() }
+    }
 
     struct MmioSmem;
 
@@ -1230,8 +1646,61 @@ mod rt {
         raw_temp: u32,
         qrtr_count: u32,
         sns_found: bool,
+        smp2p_kicked: bool,
         sns_node: u32,
         sns_port: u32,
+        vfs_inited: bool,
+        rpc_stage: u32,
+        rpc_rx_cnt: u32,
+        rpc_first_ret: u32,
+        rpc_second_ret: u32,
+        rpc_attach_tries: u32,
+        rpc_retry_ms: u64,
+        rpc_last_ret: u32,
+        rpc_open_sent: u32,
+        rpc_reg_sent: u32,
+        rpc_dl_handle: u32,
+        rpc_open_o2: usize,
+        rpc_next_o2: usize,
+        rpc_next_inflight: bool,
+        rpc_getin_inflight: u32,
+        rpc_prev_ctx: u32,
+        rpc_prev_res: u32,
+        rpc_prev_out_len: u32,
+        rpc_req_ctx: u32,
+        rpc_req_handle: u32,
+        rpc_req_sc: u32,
+        rpc_req_inlen: u32,
+        rpc_last_ireq_ms: u64,
+        ip_last_ireq_ms: u64,
+        pending_resume: bool,
+        pending_resume_node: u32,
+        pending_resume_port: u32,
+        pending_resume_local: u32,
+        resume_tx_cnt: u32,
+        accel_state: u32,
+        accel_seq: u32,
+        accel_x: i32,
+        accel_y: i32,
+        accel_z: i32,
+        accel_status: u32,
+        accel_ts: u64,
+        chip_kind: u8,
+        chip_name: [u8; 24],
+        suid_req_cnt: u32,
+        suid_ready: bool,
+        next_suid_ms: u64,
+        stream_req_sent: bool,
+        stream_port_rx_cnt: u32,
+        attr_req_sent: bool,
+        attr_state: u32,
+        attr_resp: u32,
+        attr_len: u32,
+        qmi_last_meta: u32,
+        qmi_resp_word: u32,
+        qmi_ind_word: u32,
+        accel_suid: SscSuid,
+        accel_binding: SscAccelBinding,
     }
 
     static mut STATE: State = State {
@@ -1265,8 +1734,68 @@ mod rt {
         raw_temp: 0,
         qrtr_count: 0,
         sns_found: false,
+        smp2p_kicked: false,
         sns_node: 0,
         sns_port: 0,
+        vfs_inited: false,
+        rpc_stage: 0,
+        rpc_rx_cnt: 0,
+        rpc_first_ret: 0,
+        rpc_second_ret: 0,
+        rpc_attach_tries: 0,
+        rpc_retry_ms: 0,
+        rpc_last_ret: 0,
+        rpc_open_sent: 0,
+        rpc_reg_sent: 0,
+        rpc_dl_handle: 0,
+        rpc_open_o2: 0,
+        rpc_next_o2: 0,
+        rpc_next_inflight: false,
+        rpc_getin_inflight: 0,
+        rpc_prev_ctx: 0,
+        rpc_prev_res: u32::MAX,
+        rpc_prev_out_len: 0,
+        rpc_req_ctx: 0,
+        rpc_req_handle: 0,
+        rpc_req_sc: 0,
+        rpc_req_inlen: 0,
+        rpc_last_ireq_ms: 0,
+        ip_last_ireq_ms: 0,
+        pending_resume: false,
+        pending_resume_node: 0,
+        pending_resume_port: 0,
+        pending_resume_local: 0,
+        resume_tx_cnt: 0,
+        accel_state: 0,
+        accel_seq: 0,
+        accel_x: 0,
+        accel_y: 0,
+        accel_z: 0,
+        accel_status: 0,
+        accel_ts: 0,
+        chip_kind: 4,
+        chip_name: [0u8; 24],
+        suid_req_cnt: 0,
+        suid_ready: false,
+        next_suid_ms: 0,
+        stream_req_sent: false,
+        stream_port_rx_cnt: 0,
+        attr_req_sent: false,
+        attr_state: 0,
+        attr_resp: 0,
+        attr_len: 0,
+        qmi_last_meta: 0,
+        qmi_resp_word: 0,
+        qmi_ind_word: 0,
+        accel_suid: SscSuid { low: 0, high: 0 },
+        accel_binding: SscAccelBinding {
+            suid: SscSuid { low: 0, high: 0 },
+            last_timestamp: 0,
+            max_age: 0,
+            bound: 0,
+            accepted: 0,
+            refused: 0,
+        },
     };
 
     pub fn init() {
@@ -1310,138 +1839,566 @@ mod rt {
         }
 
         let g = &mut st.glink;
-        static mut BATT_MSGS: [battmgr::ParsedMsg; 8] = [battmgr::ParsedMsg::Other; 8];
-        static mut QRTR_NEW: [(u32, u32, u32, u32); 4] = [(0, 0, 0, 0); 4];
-        let batt_msgs: &mut [battmgr::ParsedMsg; 8] = unsafe { &mut *core::ptr::addr_of_mut!(BATT_MSGS) };
-        let qrtr_new: &mut [(u32, u32, u32, u32); 4] = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_NEW) };
-        let mut qrtr_n = 0usize;
-        let mut batt_n = 0usize;
+        if !st.vfs_inited {
+            unsafe {
+                fastrpc_vfs_init(
+                    core::ptr::addr_of_mut!(VFS) as *mut u8,
+                    (FASTRPC_VA_BASE + VFS_ARENA_OFF) as *mut u8,
+                    VFS_ARENA_CAP as u32,
+                );
+            }
+            st.vfs_inited = true;
+            st.accel_state = 2; // discovering ADSP GLINK/QRTR
+        }
 
-        g.poll(&mut io, |lcid, payload| {
-            if lcid == glink::CH_PMIC_RTR {
-                st.pmic_rx_cnt = st.pmic_rx_cnt.wrapping_add(1);
-                adiag_wr(113, st.pmic_rx_cnt);
-                adiag_wr(114, payload.len() as u32);
-                for wi in 0..5 {
-                    let o = wi * 4;
-                    let word = if payload.len() >= o + 4 {
-                        u32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]])
-                    } else {
-                        0
-                    };
-                    adiag_wr(115 + wi, word);
-                }
-                let m = battmgr::parse_msg(payload);
-                if batt_n < batt_msgs.len() && m != battmgr::ParsedMsg::Other {
-                    batt_msgs[batt_n] = m;
-                    batt_n += 1;
-                }
-            } else if lcid == glink::CH_IPCRTR {
-                if let Some(ns) = qrtr::parse_new_server(payload) {
-                    if qrtr_n < qrtr_new.len() {
-                        qrtr_new[qrtr_n] = ns;
+        let batt_msgs: &mut [battmgr::ParsedMsg; 8] = unsafe { &mut *core::ptr::addr_of_mut!(BATT_MSGS) };
+        let qrtr_bufs = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_RX_BUF) };
+        let qrtr_lens = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_RX_LEN) };
+        let rpc_ctxs = unsafe { &mut *core::ptr::addr_of_mut!(RPC_RX_CTX) };
+        let rpc_rets = unsafe { &mut *core::ptr::addr_of_mut!(RPC_RX_RET) };
+
+        for _burst in 0..8 {
+            let mut progress = false;
+            let mut qrtr_n = 0usize;
+            let mut batt_n = 0usize;
+            let mut rpc_n = 0usize;
+
+            g.poll(&mut io, |lcid, payload| {
+                progress = true;
+                if lcid == glink::CH_PMIC_RTR {
+                    st.pmic_rx_cnt = st.pmic_rx_cnt.wrapping_add(1);
+                    adiag_wr(113, st.pmic_rx_cnt);
+                    adiag_wr(114, payload.len() as u32);
+                    for wi in 0..5 {
+                        let o = wi * 4;
+                        let word = if payload.len() >= o + 4 {
+                            u32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]])
+                        } else {
+                            0
+                        };
+                        adiag_wr(115 + wi, word);
+                    }
+                    let m = battmgr::parse_msg(payload);
+                    if batt_n < batt_msgs.len() && m != battmgr::ParsedMsg::Other {
+                        batt_msgs[batt_n] = m;
+                        batt_n += 1;
+                    }
+                } else if lcid == glink::CH_IPCRTR {
+                    if qrtr_n < qrtr_bufs.len() && payload.len() <= glink::MAX_RX_PKT {
+                        qrtr_bufs[qrtr_n][..payload.len()].copy_from_slice(payload);
+                        qrtr_lens[qrtr_n] = payload.len();
                         qrtr_n += 1;
                     }
+                } else if lcid == glink::CH_FASTRPC {
+                    st.rpc_rx_cnt = st.rpc_rx_cnt.wrapping_add(1);
+                    if payload.len() >= 16 && rpc_n < rpc_ctxs.len() {
+                        rpc_ctxs[rpc_n] = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        rpc_rets[rpc_n] = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                        rpc_n += 1;
+                    }
                 }
-            }
-        });
+            });
 
-        for i in 0..batt_n {
-            match batt_msgs[i] {
-                battmgr::ParsedMsg::BattResp { prop_id, value, ret_code } => {
-                    if ret_code != 0 {
-                        continue;
-                    }
-                    match prop_id {
-                        battmgr::BATT_CAPACITY => {
-                            st.raw_cap = value;
-                            st.soc = battmgr::decode_capacity(value);
-                            st.have_soc = true;
+            for i in 0..batt_n {
+                match batt_msgs[i] {
+                    battmgr::ParsedMsg::BattResp { prop_id, value, ret_code } => {
+                        if ret_code != 0 {
+                            continue;
                         }
-                        battmgr::BATT_VOLT_NOW => {
-                            st.raw_mv = value;
-                            st.volt_mv = battmgr::decode_volt_mv(value);
-                            st.have_mv = true;
-                        }
-                        battmgr::BATT_CURR_NOW => {
-                            st.raw_ma = value;
-                            st.curr_ma = battmgr::decode_curr_ma(value);
-                        }
-                        battmgr::BATT_TEMP => {
-                            st.raw_temp = value;
-                            st.temp_mc = battmgr::decode_temp_mc(value);
-                        }
-                        battmgr::BATT_STATUS => {
-                            st.batt_status = value;
-                        }
-                        _ => {}
-                    }
-                    if st.have_soc && st.have_mv {
-                        st.batt_valid = true;
-                        st.batt_updates = st.batt_updates.wrapping_add(1);
-                    }
-                }
-                battmgr::ParsedMsg::UsbResp { prop_id, value, ret_code } => {
-                    if ret_code != 0 {
-                        continue;
-                    }
-                    match prop_id {
-                        battmgr::USB_ONLINE => st.usb_online = value != 0,
-                        battmgr::USB_VOLT_NOW => st.usb_mv = battmgr::decode_volt_mv(value),
-                        battmgr::USB_CURR_NOW => {
-                            let ma = battmgr::decode_curr_ma(value);
-                            st.usb_ma = if ma > 0 { ma as u32 } else { 0 };
-                        }
-                        _ => {}
-                    }
-                }
-                battmgr::ParsedMsg::OemBuf { words, count } => {
-                    for w in 0..count.min(20) {
-                        adiag_wr(48 + w, words[w]);
-                    }
-                    if count >= 4 && (!st.have_soc || !st.have_mv) {
-                        let mv = battmgr::decode_volt_mv(words[2]);
-                        if words[2] > 0 && (2500..=10000).contains(&mv) && words[3] <= 10000 {
-                            st.soc = battmgr::decode_capacity(words[3]);
-                            st.volt_mv = mv;
-                            st.curr_ma = battmgr::decode_curr_ma(words[1]);
-                            if (words[0] as i32) != -400 {
-                                st.temp_mc = battmgr::decode_temp_mc(words[0]);
+                        match prop_id {
+                            battmgr::BATT_CAPACITY => {
+                                st.raw_cap = value;
+                                st.soc = battmgr::decode_capacity(value);
+                                st.have_soc = true;
                             }
-                            st.have_soc = true;
-                            st.have_mv = true;
+                            battmgr::BATT_VOLT_NOW => {
+                                st.raw_mv = value;
+                                st.volt_mv = battmgr::decode_volt_mv(value);
+                                st.have_mv = true;
+                            }
+                            battmgr::BATT_CURR_NOW => {
+                                st.raw_ma = value;
+                                st.curr_ma = battmgr::decode_curr_ma(value);
+                            }
+                            battmgr::BATT_TEMP => {
+                                st.raw_temp = value;
+                                st.temp_mc = battmgr::decode_temp_mc(value);
+                            }
+                            battmgr::BATT_STATUS => {
+                                st.batt_status = value;
+                            }
+                            _ => {}
+                        }
+                        if st.have_soc && st.have_mv {
                             st.batt_valid = true;
                             st.batt_updates = st.batt_updates.wrapping_add(1);
                         }
                     }
+                    battmgr::ParsedMsg::UsbResp { prop_id, value, ret_code } => {
+                        if ret_code != 0 {
+                            continue;
+                        }
+                        match prop_id {
+                            battmgr::USB_ONLINE => st.usb_online = value != 0,
+                            battmgr::USB_VOLT_NOW => st.usb_mv = battmgr::decode_volt_mv(value),
+                            battmgr::USB_CURR_NOW => {
+                                let ma = battmgr::decode_curr_ma(value);
+                                st.usb_ma = if ma > 0 { ma as u32 } else { 0 };
+                            }
+                            _ => {}
+                        }
+                    }
+                    battmgr::ParsedMsg::OemBuf { words, count } => {
+                        for w in 0..count.min(20) {
+                            adiag_wr(48 + w, words[w]);
+                        }
+                        if count >= 4 && (!st.have_soc || !st.have_mv) {
+                            let mv = battmgr::decode_volt_mv(words[2]);
+                            if words[2] > 0 && (2500..=10000).contains(&mv) && words[3] <= 10000 {
+                                st.soc = battmgr::decode_capacity(words[3]);
+                                st.volt_mv = mv;
+                                st.curr_ma = battmgr::decode_curr_ma(words[1]);
+                                if (words[0] as i32) != -400 {
+                                    st.temp_mc = battmgr::decode_temp_mc(words[0]);
+                                }
+                                st.have_soc = true;
+                                st.have_mv = true;
+                                st.batt_valid = true;
+                                st.batt_updates = st.batt_updates.wrapping_add(1);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        for i in 0..qrtr_n {
-            let (svc, _inst, node, port) = qrtr_new[i];
-            let idx = st.qrtr_count as usize;
-            if idx < 16 {
-                adiag_wr(80 + idx * 2, svc);
-                adiag_wr(80 + idx * 2 + 1, (node << 16) | (port & 0xffff));
+            // Handle FastRPC responses (smq_invoke_rsp / smq_invoke_rspv2).
+            for i in 0..rpc_n {
+                let rctx = rpc_ctxs[i];
+                let rret = rpc_rets[i];
+                st.rpc_last_ret = rret;
+                let cidx = (rctx & !0x3u32) >> 6;
+                if cidx == 1 && st.rpc_stage == 1 {
+                    st.rpc_first_ret = rret;
+                    st.rpc_stage = if rret == 0 { 2 } else { 10 };
+                    progress = true;
+                } else if cidx == 7 && st.rpc_stage == 11 {
+                    st.rpc_second_ret = rret;
+                    if rret == 0 {
+                        st.rpc_stage = 2;
+                    } else if st.rpc_attach_tries < 16 {
+                        st.rpc_attach_tries = st.rpc_attach_tries.wrapping_add(1);
+                        st.rpc_retry_ms = now_ms.saturating_add(500);
+                        st.rpc_stage = 0;
+                    } else {
+                        st.rpc_stage = 12;
+                    }
+                    progress = true;
+                } else if cidx == 2 && st.rpc_stage == 3 && rret == 0 {
+                    st.rpc_stage = 4;
+                    progress = true;
+                } else if cidx == 3 {
+                    st.rpc_next_inflight = false;
+                    progress = true;
+                    if rret == 0 && st.rpc_next_o2 != 0 {
+                        let p2 = FASTRPC_VA_BASE + 0x2000 + st.rpc_next_o2;
+                        let r_ctx = rpc_rd32(p2);
+                        let r_h = rpc_rd32(p2 + 4);
+                        let r_sc = rpc_rd32(p2 + 8);
+                        let r_len = rpc_rd32(p2 + 12);
+                        if r_len <= 8192 {
+                            let mut out_used = 0u32;
+                            let vrc = unsafe {
+                                fastrpc_vfs_handle(
+                                    core::ptr::addr_of_mut!(VFS) as *mut u8,
+                                    r_h,
+                                    r_sc,
+                                    (FASTRPC_VA_BASE + 0xa000) as *const u8,
+                                    r_len,
+                                    (FASTRPC_VA_BASE + 0x8000) as *mut u8,
+                                    8192,
+                                    &mut out_used,
+                                )
+                            };
+                            st.rpc_prev_ctx = r_ctx;
+                            st.rpc_prev_res = vrc as u32;
+                            st.rpc_prev_out_len = out_used;
+                        } else if r_len <= 16384 {
+                            st.rpc_req_ctx = r_ctx;
+                            st.rpc_req_handle = r_h;
+                            st.rpc_req_sc = r_sc;
+                            st.rpc_req_inlen = r_len;
+                            st.rpc_getin_inflight = 1;
+                        } else {
+                            st.rpc_prev_ctx = r_ctx;
+                            st.rpc_prev_res = 14;
+                            st.rpc_prev_out_len = 0;
+                        }
+                    }
+                } else if cidx == 6 {
+                    st.rpc_getin_inflight = 0;
+                    progress = true;
+                    if rret == 0 {
+                        let mut out_used = 0u32;
+                        let vrc = unsafe {
+                            fastrpc_vfs_handle(
+                                core::ptr::addr_of_mut!(VFS) as *mut u8,
+                                st.rpc_req_handle,
+                                st.rpc_req_sc,
+                                (FASTRPC_VA_BASE + 0xc000) as *const u8,
+                                st.rpc_req_inlen,
+                                (FASTRPC_VA_BASE + 0x8000) as *mut u8,
+                                8192,
+                                &mut out_used,
+                            )
+                        };
+                        st.rpc_prev_ctx = st.rpc_req_ctx;
+                        st.rpc_prev_res = vrc as u32;
+                        st.rpc_prev_out_len = out_used;
+                    } else {
+                        st.rpc_prev_ctx = st.rpc_req_ctx;
+                        st.rpc_prev_res = rret;
+                        st.rpc_prev_out_len = 0;
+                    }
+                } else if cidx == 4 && rret == 0 {
+                    let p5 = FASTRPC_VA_BASE + 0x5000 + st.rpc_open_o2;
+                    let h = rpc_rd32(p5);
+                    let derr = rpc_rd32(p5 + 4);
+                    st.rpc_dl_handle = h;
+                    if derr == 0 && h != 0 {
+                        st.rpc_open_sent = 2;
+                        progress = true;
+                    }
+                } else if cidx == 5 {
+                    st.rpc_reg_sent = 2;
+                    progress = true;
+                }
             }
-            st.qrtr_count = st.qrtr_count.wrapping_add(1);
-            if svc == qrtr::SNS_CLIENT_SVC {
-                st.sns_found = true;
-                st.sns_node = node;
-                st.sns_port = port;
-            }
-        }
 
-        // Recover if an intent request got dropped while free_intent_count() == 0.
-        if g.pmic.intent_req_inflight && g.pmic.free_intent_count() == 0 {
-            if now_ms.wrapping_sub(st.last_ireq_ms) >= 2000 {
-                g.pmic.intent_req_inflight = false;
+            // Handle QRTR IPCRTR packets (NEW_SERVER, confirm_rx RESUME_TX, SNS QMI/Protobuf).
+            for i in 0..qrtr_n {
+                let pkt = &qrtr_bufs[i][..qrtr_lens[i]];
+                let Some(h) = qrtr::parse_header(pkt) else {
+                    continue;
+                };
+                if h.confirm_rx != 0 {
+                    let rbuf = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_RESUME_TMP) };
+                    let rlen = qrtr::build_resume_tx(rbuf, LOCAL_QRTR_NODE, h.dst_port, h.src_node, h.src_port);
+                    if rlen > 0 && g.send_data(&mut io, glink::CH_IPCRTR, &rbuf[..rlen]) {
+                        st.resume_tx_cnt = st.resume_tx_cnt.wrapping_add(1);
+                    } else {
+                        st.pending_resume = true;
+                        st.pending_resume_node = h.src_node;
+                        st.pending_resume_port = h.src_port;
+                        st.pending_resume_local = h.dst_port;
+                    }
+                }
+                if h.qtype == qrtr::QRTR_TYPE_NEW_SERVER {
+                    if let Some((svc, _inst, node, port)) = qrtr::parse_new_server(pkt) {
+                        let idx = st.qrtr_count as usize;
+                        if idx < 16 {
+                            adiag_wr(80 + idx * 2, svc);
+                            adiag_wr(80 + idx * 2 + 1, (node << 16) | (port & 0xffff));
+                        }
+                        st.qrtr_count = st.qrtr_count.wrapping_add(1);
+                        if svc == qrtr::SNS_CLIENT_SVC {
+                            st.sns_found = true;
+                            st.sns_node = node;
+                            st.sns_port = port;
+                            if st.accel_state < 3 {
+                                st.accel_state = 3;
+                            }
+                        }
+                    }
+                } else if h.qtype == qrtr::QRTR_TYPE_DATA
+                    && (h.dst_port == SNS_PORT_SUID || h.dst_port == SNS_PORT_STREAM || h.dst_port == SNS_PORT_ATTR)
+                    && h.payload.len() >= 7
+                {
+                    st.qmi_last_meta = ((h.qtype & 0xf) << 20)
+                        | ((h.dst_port & 0xff) << 12)
+                        | ((h.confirm_rx != 0) as u32) << 11
+                        | (h.payload.len() as u32 & 0x7ff);
+                    if h.dst_port == SNS_PORT_STREAM {
+                        st.stream_port_rx_cnt = st.stream_port_rx_cnt.wrapping_add(1);
+                    }
+                    let mut txn = 0u16;
+                    let mut qerr = 0u16;
+                    let mut sres = 0u32;
+                    let mut cid = 0u64;
+                    let rc_resp = unsafe {
+                        sns_qmi_decode_resp(
+                            h.payload.as_ptr(),
+                            h.payload.len(),
+                            &mut txn,
+                            &mut qerr,
+                            &mut sres,
+                            &mut cid,
+                        )
+                    };
+                    if h.dst_port == SNS_PORT_ATTR {
+                        if rc_resp == 0 {
+                            st.attr_resp = 0x80
+                                | if qerr != 0 || sres != 0 { 0x40 } else { 0 }
+                                | ((if qerr != 0 { u32::from(qerr) } else { sres }) & 0x3f);
+                            if st.attr_state < 1 {
+                                st.attr_state = 1;
+                            }
+                        } else {
+                            let mut mid = 0u16;
+                            let mut pb_ptr: *const u8 = core::ptr::null();
+                            let mut pb_len = 0usize;
+                            let rc_ind = unsafe {
+                                sns_qmi_decode_ind(
+                                    h.payload.as_ptr(),
+                                    h.payload.len(),
+                                    &mut mid,
+                                    &mut cid,
+                                    &mut pb_ptr,
+                                    &mut pb_len,
+                                )
+                            };
+                            if rc_ind == 0 && !pb_ptr.is_null() {
+                                st.attr_len = pb_len as u32;
+                                let rc_name = unsafe {
+                                    ssc_decode_attr_name(
+                                        pb_ptr,
+                                        pb_len,
+                                        st.chip_name.as_mut_ptr(),
+                                        st.chip_name.len(),
+                                    )
+                                };
+                                st.attr_state = if rc_name == 0 { 3 } else { 2 };
+                            }
+                        }
+                    } else if rc_resp == 0 {
+                        st.qmi_resp_word = 0x8000_0000
+                            | (u32::from(qerr) << 16)
+                            | (u32::from(txn & 0xff) << 8)
+                            | (sres & 0xff);
+                        if (qerr != 0 || sres != 0) && st.accel_state != 1 {
+                            st.accel_state = 6;
+                        }
+                    } else {
+                        let mut mid = 0u16;
+                        let mut pb_ptr: *const u8 = core::ptr::null();
+                        let mut pb_len = 0usize;
+                        let rc_ind = unsafe {
+                            sns_qmi_decode_ind(
+                                h.payload.as_ptr(),
+                                h.payload.len(),
+                                &mut mid,
+                                &mut cid,
+                                &mut pb_ptr,
+                                &mut pb_len,
+                            )
+                        };
+                        if rc_ind == 0 && !pb_ptr.is_null() {
+                            if !st.suid_ready && h.dst_port == SNS_PORT_SUID {
+                                let mut found = SscSuid { low: 0, high: 0 };
+                                let rc = unsafe {
+                                    ssc_decode_suid_event(pb_ptr, pb_len, b"accel".as_ptr(), 5, &mut found)
+                                };
+                                st.qmi_ind_word = 0x8000_0000
+                                    | (((rc as u32) & 0xff) << 20)
+                                    | ((pb_len as u32) & 0xfffff);
+                                if rc == 0 {
+                                    st.accel_suid = found;
+                                    unsafe {
+                                        let _ = ssc_accel_bind(&mut st.accel_binding, &st.accel_suid, u64::MAX);
+                                    }
+                                    st.suid_ready = true;
+                                    if st.accel_state < 5 {
+                                        st.accel_state = 5;
+                                    }
+                                    progress = true;
+                                }
+                            } else if st.suid_ready {
+                                let mut sample = SscAccelSample {
+                                    xyz_um_s2: [0; 3],
+                                    status: 0,
+                                    timestamp: 0,
+                                };
+                                let mut evs = 0u32;
+                                let rc = unsafe {
+                                    ssc_decode_accel_events(
+                                        &mut st.accel_binding,
+                                        pb_ptr,
+                                        pb_len,
+                                        u64::MAX,
+                                        &mut sample,
+                                        &mut evs,
+                                    )
+                                };
+                                if rc == 0 && evs > 0 {
+                                    st.accel_x = sample.xyz_um_s2[0];
+                                    st.accel_y = sample.xyz_um_s2[1];
+                                    st.accel_z = sample.xyz_um_s2[2];
+                                    st.accel_status = sample.status;
+                                    st.accel_ts = sample.timestamp;
+                                    st.accel_seq = st.accel_seq.wrapping_add(1);
+                                    st.accel_state = 1;
+                                } else if rc != -5 {
+                                    st.qmi_ind_word = 0x8000_0000
+                                        | (((rc as u32) & 0xff) << 20)
+                                        | ((pb_len as u32) & 0xfffff);
+                                }
+                            }
+                        } else {
+                            st.qmi_ind_word = 0x4000_0000
+                                | (((rc_resp as u32) & 0xff) << 8)
+                                | ((rc_ind as u32) & 0xff);
+                        }
+                    }
+                }
+            }
+
+            // Recover dropped intent requests across all 3 channels.
+            if g.pmic.intent_req_inflight && g.pmic.free_intent_count() == 0 {
+                if now_ms.wrapping_sub(st.last_ireq_ms) >= 2000 {
+                    g.pmic.intent_req_inflight = false;
+                    st.last_ireq_ms = now_ms;
+                }
+            } else {
                 st.last_ireq_ms = now_ms;
             }
-        } else {
-            st.last_ireq_ms = now_ms;
+            if g.ipcrtr.intent_req_inflight && g.ipcrtr.free_intent_count() == 0 {
+                if now_ms.wrapping_sub(st.ip_last_ireq_ms) >= 2000 {
+                    g.ipcrtr.intent_req_inflight = false;
+                    st.ip_last_ireq_ms = now_ms;
+                }
+            } else {
+                st.ip_last_ireq_ms = now_ms;
+            }
+            if g.fastrpc.intent_req_inflight && g.fastrpc.free_intent_count() == 0 {
+                if now_ms.wrapping_sub(st.rpc_last_ireq_ms) >= 2000 {
+                    g.fastrpc.intent_req_inflight = false;
+                    st.rpc_last_ireq_ms = now_ms;
+                }
+            } else {
+                st.rpc_last_ireq_ms = now_ms;
+            }
+
+            // Drive FastRPC reverse-RPC bootstrap + listener loop.
+            if g.fastrpc.is_open() {
+                if g.fastrpc.free_intent_count() == 0 {
+                    if !g.fastrpc.intent_req_inflight {
+                        let _ = g.request_remote_intent(&mut io, glink::CH_FASTRPC, 64);
+                    }
+                } else if st.rpc_stage == 0 && st.sns_found && now_ms >= st.rpc_retry_ms {
+                    let tgid = 100u32.to_le_bytes();
+                    let _ = rpc_pack_invoke(0x0000, 0x0001_0000, &[4], &tgid, &[], 0, 0);
+                    if send_fastrpc(
+                        g, &mut io, 0, 1, (1u64 << 6) | FASTRPC_SENSORS_PD,
+                        FASTRPC_HANDLE_PG, 0x0001_0000, FASTRPC_IOVA_BASE, 4096,
+                    ) {
+                        st.rpc_stage = 1;
+                        progress = true;
+                    }
+                } else if st.rpc_stage == 10 {
+                    let mut param = [0u8; 8];
+                    param[0..4].copy_from_slice(&100u32.to_le_bytes());
+                    param[4..8].copy_from_slice(&8u32.to_le_bytes());
+                    let _ = rpc_pack_invoke(0x0000, 0x0c02_0000, &[8, 8], &param, b"sscrpcd\0", 0, 0);
+                    if send_fastrpc(
+                        g, &mut io, 0, 1, (7u64 << 6) | FASTRPC_SENSORS_PD,
+                        FASTRPC_HANDLE_PG, 0x0c02_0000, FASTRPC_IOVA_BASE, 4096,
+                    ) {
+                        st.rpc_stage = 11;
+                        progress = true;
+                    }
+                } else if st.rpc_stage == 2 {
+                    let _ = rpc_pack_invoke(0x1000, 0x0300_0000, &[], &[], &[], 0, 0);
+                    if send_fastrpc(
+                        g, &mut io, 100, 1, (2u64 << 6) | FASTRPC_SENSORS_PD,
+                        FASTRPC_HANDLE_LISTENER, 0x0300_0000, FASTRPC_IOVA_BASE + 0x1000, 4096,
+                    ) {
+                        st.rpc_stage = 3;
+                        progress = true;
+                    }
+                } else if st.rpc_stage == 4 || st.rpc_stage == 5 {
+                    if st.rpc_stage == 4 {
+                        st.rpc_stage = 5;
+                    }
+                    if st.rpc_open_sent == 0 && g.fastrpc.free_intent_count() > 0 {
+                        let in0 = [22u32, 255u32];
+                        let in0_b = [
+                            in0[0].to_le_bytes()[0], in0[0].to_le_bytes()[1], in0[0].to_le_bytes()[2], in0[0].to_le_bytes()[3],
+                            in0[1].to_le_bytes()[0], in0[1].to_le_bytes()[1], in0[1].to_le_bytes()[2], in0[1].to_le_bytes()[3],
+                        ];
+                        let name_dl = b"adsp_default_listener\0";
+                        let (o2, _) = rpc_pack_invoke(0x5000, 0x0002_0200, &[8, 22, 8, 255], &in0_b, name_dl, 0, 0);
+                        st.rpc_open_o2 = o2;
+                        if send_fastrpc(
+                            g, &mut io, 100, 2, (4u64 << 6) | FASTRPC_SENSORS_PD,
+                            0, 0x0002_0200, FASTRPC_IOVA_BASE + 0x5000, 4096,
+                        ) {
+                            st.rpc_open_sent = 1;
+                            progress = true;
+                        }
+                    } else if st.rpc_open_sent == 2 && st.rpc_reg_sent == 0 && st.rpc_dl_handle != 0 && g.fastrpc.free_intent_count() > 0 {
+                        let _ = rpc_pack_invoke(0x6000, 0x0000_0000, &[], &[], &[], 0, 0);
+                        if send_fastrpc(
+                            g, &mut io, 100, 2, (5u64 << 6) | FASTRPC_SENSORS_PD,
+                            st.rpc_dl_handle, 0x0000_0000, FASTRPC_IOVA_BASE + 0x6000, 4096,
+                        ) {
+                            st.rpc_reg_sent = 1;
+                            progress = true;
+                        }
+                    }
+                    if st.rpc_getin_inflight == 1 && g.fastrpc.free_intent_count() > 0 {
+                        let mut in6 = [0u8; 12];
+                        in6[0..4].copy_from_slice(&st.rpc_req_ctx.to_le_bytes());
+                        in6[8..12].copy_from_slice(&16384u32.to_le_bytes());
+                        let _ = rpc_pack_invoke(0x7000, 0x0501_0200, &[12, 16384, 4], &in6, &[], 0xc000, 0);
+                        if send_fastrpc(
+                            g, &mut io, 100, 1, (6u64 << 6) | FASTRPC_SENSORS_PD,
+                            FASTRPC_HANDLE_LISTENER, 0x0501_0200, FASTRPC_IOVA_BASE + 0x7000, 4096,
+                        ) {
+                            st.rpc_getin_inflight = 2;
+                            progress = true;
+                        }
+                    } else if !st.rpc_next_inflight && st.rpc_getin_inflight == 0 && g.fastrpc.free_intent_count() > 0 {
+                        let mut in0 = [0u8; 16];
+                        in0[0..4].copy_from_slice(&st.rpc_prev_ctx.to_le_bytes());
+                        in0[4..8].copy_from_slice(&st.rpc_prev_res.to_le_bytes());
+                        in0[8..12].copy_from_slice(&st.rpc_prev_out_len.to_le_bytes());
+                        in0[12..16].copy_from_slice(&8192u32.to_le_bytes());
+                        let in1_dma = if st.rpc_prev_out_len > 0 { 0x8000 } else { 0 };
+                        let (o2, _) = rpc_pack_invoke(
+                            0x2000, 0x0402_0200, &[16, st.rpc_prev_out_len, 16, 8192],
+                            &in0, &[], in1_dma, 0xa000,
+                        );
+                        st.rpc_next_o2 = o2;
+                        if send_fastrpc(
+                            g, &mut io, 100, 1, (3u64 << 6) | FASTRPC_SENSORS_PD,
+                            FASTRPC_HANDLE_LISTENER, 0x0402_0200, FASTRPC_IOVA_BASE + 0x2000, 4096,
+                        ) {
+                            st.rpc_next_inflight = true;
+                            progress = true;
+                        }
+                    }
+                }
+            }
+
+            // Flush deferred QRTR RESUME_TX.
+            if g.ipcrtr.is_open() && st.pending_resume && g.ipcrtr.free_intent_count() > 0 {
+                let rbuf = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_RESUME_TMP) };
+                let rlen = qrtr::build_resume_tx(
+                    rbuf,
+                    LOCAL_QRTR_NODE,
+                    st.pending_resume_local,
+                    st.pending_resume_node,
+                    st.pending_resume_port,
+                );
+                if rlen > 0 && g.send_data(&mut io, glink::CH_IPCRTR, &rbuf[..rlen]) {
+                    st.resume_tx_cnt = st.resume_tx_cnt.wrapping_add(1);
+                    st.pending_resume = false;
+                }
+            }
+
+            if !progress {
+                break;
+            }
         }
 
         // Send initial control packets and periodic battmgr queries.
@@ -1473,9 +2430,129 @@ mod rt {
         }
 
         if g.ipcrtr.is_open() && !st.hello_sent {
-            let hello = qrtr::build_hello(1);
+            let hello = qrtr::build_hello(LOCAL_QRTR_NODE);
             if g.send_data(&mut io, glink::CH_IPCRTR, &hello) {
                 st.hello_sent = true;
+            }
+        }
+
+        // Drive SSC SNS_CLIENT_SVC (0x190) discovery -> 25 Hz stream + ATTR query.
+        if g.ipcrtr.is_open() && st.hello_sent && st.sns_found {
+            if !st.smp2p_kicked {
+                if let Some((poff, psize, pfree)) = st.part {
+                    let rx_smp = smem::get_private_item(&io, poff, psize, pfree, 443);
+                    let rx_smp_sz = rx_smp.map_or(0, |(_, sz)| sz);
+                    adiag_wr(25, rx_smp_sz as u32);
+                    if let Some((rx_off, rx_sz)) = rx_smp {
+                        if rx_sz >= 20 {
+                            let in_w1 = io.rd32(rx_off + 4);
+                            let in_ver = in_w1 & 0xff;
+                            let in_feat = (in_w1 >> 8) & 0xff_ffff;
+                            let in_flags = io.rd32(rx_off + 16);
+                            if in_ver != 0 {
+                                if let Some((tx_off, tx_sz)) = smem::get_private_item(&io, poff, psize, pfree, 429) {
+                                    if tx_sz >= 20 {
+                                        let tx_w1 = (in_ver & 0xff) | ((in_feat & 1) << 8);
+                                        io.wr32(tx_off + 4, tx_w1);
+                                        let restart_ack = (in_flags & 1) << 1;
+                                        let tx_flags = (io.rd32(tx_off + 16) & !2u32) | restart_ack;
+                                        io.wr32(tx_off + 16, tx_flags);
+                                        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                    ((IPCC_VA + IPCC_REG_SEND_ID) as *mut u32)
+                        .write_volatile((IPCC_CLIENT_LPASS << 16) | IPCC_SIGNAL_SMP2P);
+                    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                }
+                st.smp2p_kicked = true;
+            }
+            if !st.suid_ready && (st.rpc_reg_sent == 2 || now_ms >= 4000) && now_ms >= st.next_suid_ms {
+                let pb = unsafe { &mut *core::ptr::addr_of_mut!(PB_TMP) };
+                let qpkt = unsafe { &mut *core::ptr::addr_of_mut!(QPKT_TMP) };
+                let qtx = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_TX_TMP) };
+                let mut pb_len = 0usize;
+                if unsafe {
+                    ssc_encode_suid_lookup_req(pb.as_mut_ptr(), pb.len(), &mut pb_len, b"accel".as_ptr(), 5, 0)
+                } == 0 {
+                    let qlen = unsafe {
+                        sns_qmi_encode_client_req(
+                            qpkt.as_mut_ptr(),
+                            qpkt.len(),
+                            st.suid_req_cnt.wrapping_add(1) as u16,
+                            pb.as_ptr(),
+                            pb_len,
+                        )
+                    };
+                    if let Some(plen) = qrtr::build_packet(
+                        qtx,
+                        qrtr::QRTR_TYPE_DATA,
+                        LOCAL_QRTR_NODE,
+                        SNS_PORT_SUID,
+                        st.sns_node,
+                        st.sns_port,
+                        &qpkt[..qlen],
+                    ) {
+                        if g.send_data(&mut io, glink::CH_IPCRTR, &qtx[..plen]) {
+                            st.suid_req_cnt = st.suid_req_cnt.wrapping_add(1);
+                            let wait = if st.suid_req_cnt < 32 { 500 } else { 5000 };
+                            st.next_suid_ms = now_ms.saturating_add(wait);
+                            if st.accel_state < 4 {
+                                st.accel_state = 4;
+                            }
+                        }
+                    }
+                }
+            }
+            if st.suid_ready && !st.stream_req_sent && g.ipcrtr.free_intent_count() > 0 {
+                let pb = unsafe { &mut *core::ptr::addr_of_mut!(PB_TMP) };
+                let qpkt = unsafe { &mut *core::ptr::addr_of_mut!(QPKT_TMP) };
+                let qtx = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_TX_TMP) };
+                let mut pb_len = 0usize;
+                if unsafe {
+                    ssc_encode_accel_stream_req(pb.as_mut_ptr(), pb.len(), &mut pb_len, &st.accel_suid, ACCEL_RATE_25HZ_F32)
+                } == 0 {
+                    let qlen = unsafe {
+                        sns_qmi_encode_client_req(qpkt.as_mut_ptr(), qpkt.len(), 0x200, pb.as_ptr(), pb_len)
+                    };
+                    let qlen = qmi_append_jumbo(qpkt, qlen);
+                    if let Some(plen) = qrtr::build_packet(
+                        qtx,
+                        qrtr::QRTR_TYPE_DATA,
+                        LOCAL_QRTR_NODE,
+                        SNS_PORT_STREAM,
+                        st.sns_node,
+                        st.sns_port,
+                        &qpkt[..qlen],
+                    ) {
+                        if g.send_data(&mut io, glink::CH_IPCRTR, &qtx[..plen]) {
+                            st.stream_req_sent = true;
+                        }
+                    }
+                }
+            }
+            if st.suid_ready && !st.attr_req_sent && g.ipcrtr.free_intent_count() > 0 {
+                let qpkt = unsafe { &mut *core::ptr::addr_of_mut!(QPKT_TMP) };
+                let qtx = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_TX_TMP) };
+                let qlen = encode_attr_qmi_req(qpkt, 0x300, &st.accel_suid);
+                if let Some(plen) = qrtr::build_packet(
+                    qtx,
+                    qrtr::QRTR_TYPE_DATA,
+                    LOCAL_QRTR_NODE,
+                    SNS_PORT_ATTR,
+                    st.sns_node,
+                    st.sns_port,
+                    &qpkt[..qlen],
+                ) {
+                    if g.send_data(&mut io, glink::CH_IPCRTR, &qtx[..plen]) {
+                        st.attr_req_sent = true;
+                    }
+                }
             }
         }
 
@@ -1516,6 +2593,72 @@ mod rt {
         adiag_wr(74, st.sns_node);
         adiag_wr(75, st.sns_port);
 
+        // Publish M8B-1 FastRPC VFS + SSC accel diagnostics (words 120..155) + CB41 RO snapshot (164..167).
+        adiag_wr(120, g.fastrpc.state_bits());
+        adiag_wr(121, st.rpc_stage);
+        adiag_wr(
+            122,
+            (st.rpc_open_sent & 0xf)
+                | ((st.rpc_reg_sent & 0xf) << 4)
+                | (u32::from(st.rpc_next_inflight) << 8)
+                | ((st.rpc_getin_inflight & 0xf) << 12)
+                | ((st.rpc_dl_handle & 0xffff) << 16),
+        );
+        adiag_wr(123, st.rpc_rx_cnt);
+        adiag_wr(124, st.rpc_last_ret);
+        adiag_wr(125, vfs_rd32(9200)); // rev_calls
+        adiag_wr(126, (vfs_rd32(9208) & 0xffff) | (vfs_rd32(9212) << 16)); // fopen_calls | fopen_fail
+        adiag_wr(127, (vfs_rd32(9216) & 0xffff) | (vfs_rd32(9220) << 16)); // opendir | readdir
+        adiag_wr(128, (vfs_rd32(9244) & 0xffff) | (vfs_rd32(9272) << 16)); // unhandled | ram_count
+        adiag_wr(129, vfs_rd32(9248)); // last_handle
+        adiag_wr(130, vfs_rd32(9252)); // last_sc
+        adiag_wr(131, vfs_rd32(9256)); // last_ret
+        adiag_wr(132, vfs_rd32(9276)); // fail_reason
+        adiag_wr(133, vfs_rd32(9280)); // fail_sc
+        for wi in 0..5 {
+            adiag_wr(134 + wi, vfs_rd32(9284 + wi * 4)); // fail_tail[0..20]
+        }
+        adiag_wr(139, st.accel_state);
+        adiag_wr(140, st.accel_seq);
+        adiag_wr(141, st.accel_x as u32);
+        adiag_wr(142, st.accel_y as u32);
+        adiag_wr(143, st.accel_z as u32);
+        adiag_wr(144, (u32::from(st.chip_kind) << 8) | (st.accel_status & 0xff));
+        adiag_wr(145, st.accel_ts as u32);
+        adiag_wr(
+            146,
+            (st.suid_req_cnt & 0xffff)
+                | (u32::from(st.suid_ready) << 16)
+                | (u32::from(st.stream_req_sent) << 17)
+                | (u32::from(st.attr_req_sent) << 18)
+                | ((st.attr_state & 0xf) << 20)
+                | ((st.resume_tx_cnt & 0xff) << 24),
+        );
+        adiag_wr(147, st.qmi_resp_word);
+        adiag_wr(148, st.qmi_ind_word);
+        adiag_wr(149, st.qmi_last_meta);
+        adiag_wr(150, st.stream_port_rx_cnt);
+        adiag_wr(151, (st.attr_resp & 0xffff) | (st.attr_len << 16));
+        for wi in 0..4 {
+            let o = wi * 4;
+            let w = u32::from_le_bytes([
+                st.chip_name[o],
+                st.chip_name[o + 1],
+                st.chip_name[o + 2],
+                st.chip_name[o + 3],
+            ]);
+            adiag_wr(152 + wi, w);
+        }
+        adiag_wr(157, st.rpc_first_ret);
+        adiag_wr(168, st.rpc_second_ret);
+        adiag_wr(169, st.rpc_attach_tries);
+        unsafe {
+            adiag_wr(164, ((ADSP_CB41_VA + 0x058) as *const u32).read_volatile()); // CB41 FSR
+            adiag_wr(165, ((ADSP_CB41_VA + 0x068) as *const u32).read_volatile()); // CB41 FSYNR0
+            adiag_wr(166, ((ADSP_CB41_VA + 0x060) as *const u32).read_volatile()); // CB41 FAR_LO
+            adiag_wr(167, ((ADSP_CB41_VA + 0x064) as *const u32).read_volatile()); // CB41 FAR_HI
+        }
+
         let cw = charge_words();
         pdiag_wr(31, battery_percent() as u32);
         pdiag_wr(36, u32::from(st.usb_online));
@@ -1545,6 +2688,34 @@ mod rt {
         if st.batt_valid { Some((st.soc, st.volt_mv, st.curr_ma)) } else { None }
     }
 
+    pub fn accel_sample() -> Option<AccelSample> {
+        if adiag_rd(0) != ADSP_DIAG_MAGIC || adiag_rd(1) != 10 {
+            return None;
+        }
+        let st = unsafe { &*core::ptr::addr_of!(STATE) };
+        Some(AccelSample {
+            state: st.accel_state,
+            chip: st.chip_kind,
+            id: st.accel_status as u8,
+            seq: st.accel_seq,
+            x_um_s2: st.accel_x,
+            y_um_s2: st.accel_y,
+            z_um_s2: st.accel_z,
+        })
+    }
+
+    pub fn wake_ms() -> Option<u64> {
+        if adiag_rd(0) != ADSP_DIAG_MAGIC || adiag_rd(1) != 10 {
+            return Some(100);
+        }
+        let st = unsafe { &*core::ptr::addr_of!(STATE) };
+        if st.accel_state != 1 {
+            Some(5)
+        } else {
+            Some(20)
+        }
+    }
+
     pub fn charge_words() -> [u32; 2] {
         let st = unsafe { &*core::ptr::addr_of!(STATE) };
         if !st.batt_valid {
@@ -1555,7 +2726,7 @@ mod rt {
 }
 
 #[cfg(not(test))]
-pub use rt::{battery_percent, battery_reading_full, charge_words, init, poll};
+pub use rt::{accel_sample, battery_percent, battery_reading_full, charge_words, init, poll, wake_ms};
 
 // ============================================================================
 // Host unit tests
@@ -1640,8 +2811,8 @@ mod tests {
         let mut mem = VecMem::new(0x1_0000);
         let desc = 0x1000usize;
         let tx = 0x1100usize;
-        let rx = 0x1200usize;
-        let flen = 256usize;
+        let rx = 0x1300usize;
+        let flen = 512usize;
         let mut g = glink::Glink::new(desc, tx, flen, rx, flen);
 
         // First poll sends VERSION.
@@ -1754,11 +2925,95 @@ mod tests {
         let mut ns = [0u8; 56];
         ns[0..4].copy_from_slice(&1u32.to_le_bytes());
         ns[4..8].copy_from_slice(&qrtr::QRTR_TYPE_NEW_SERVER.to_le_bytes());
+        ns[20..24].copy_from_slice(&20u32.to_le_bytes());
         ns[32..36].copy_from_slice(&qrtr::QRTR_TYPE_NEW_SERVER.to_le_bytes());
         ns[36..40].copy_from_slice(&qrtr::SNS_CLIENT_SVC.to_le_bytes());
         ns[40..44].copy_from_slice(&0x101u32.to_le_bytes());
         ns[44..48].copy_from_slice(&5u32.to_le_bytes());
         ns[48..52].copy_from_slice(&0x4002u32.to_le_bytes());
         assert_eq!(qrtr::parse_new_server(&ns), Some((0x190, 0x101, 5, 0x4002)));
+    }
+
+    #[test]
+    fn glink_three_channel_fastrpc_and_4k_rx() {
+        let mut mem = VecMem::new(0x1_0000);
+        let desc = 0x1000usize;
+        let tx = 0x1100usize;
+        let rx = 0x2000usize;
+        let flen = 0x3000usize;
+        let mut g = glink::Glink::new(desc, tx, flen, rx, flen);
+        let mut got = Vec::<(u16, Vec<u8>)>::new();
+
+        let mut rx_head = 0usize;
+        let push_rx = |m: &mut VecMem, head: &mut usize, cmd: u16, p1: u16, p2: u32, data: &[u8]| {
+            let mut f = vec![0u8; (8 + data.len() + 7) & !7];
+            f[0..2].copy_from_slice(&cmd.to_le_bytes());
+            f[2..4].copy_from_slice(&p1.to_le_bytes());
+            f[4..8].copy_from_slice(&p2.to_le_bytes());
+            f[8..8 + data.len()].copy_from_slice(data);
+            for b in f {
+                m.wr8(rx + *head, b);
+                *head = (*head + 1) % flen;
+            }
+            m.wr32(desc + 12, *head as u32);
+        };
+
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        push_rx(&mut mem, &mut rx_head, glink::CMD_VERSION_ACK, 1, glink::GLINK_FEATURE_INTENT_REUSE, &[]);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert!(g.pmic.local_open && g.ipcrtr.local_open && g.fastrpc.local_open);
+
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN_ACK, glink::CH_FASTRPC, 0, &[]);
+        let fname = b"fastrpcglink-apps-dsp\0";
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN, 9, fname.len() as u32, fname);
+        let mut ib = [0u8; 8];
+        ib[0..4].copy_from_slice(&256u32.to_le_bytes());
+        ib[4..8].copy_from_slice(&77u32.to_le_bytes());
+        push_rx(&mut mem, &mut rx_head, glink::CMD_INTENT, 9, 1, &ib);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert!(g.fastrpc.ready_for_tx() && g.fastrpc.intents_sent);
+        let msg = [0xaau8; 40];
+        assert!(g.send_data(&mut mem, glink::CH_FASTRPC, &msg));
+
+        // 4096-byte jumbo RX delivery on IPCRTR via pre-advertised intent 105.
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN_ACK, glink::CH_IPCRTR, 0, &[]);
+        let iname = b"IPCRTR\0";
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN, 8, iname.len() as u32, iname);
+        let mut jumbo = vec![0u8; 8 + 3000];
+        jumbo[0..4].copy_from_slice(&3000u32.to_le_bytes());
+        jumbo[4..8].copy_from_slice(&0u32.to_le_bytes());
+        for i in 0..3000 {
+            jumbo[8 + i] = (i & 0xff) as u8;
+        }
+        push_rx(&mut mem, &mut rx_head, glink::CMD_TX_DATA, 8, 105, &jumbo);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, glink::CH_IPCRTR);
+        assert_eq!(got[0].1.len(), 3000);
+        assert_eq!(got[0].1[2999], (2999 & 0xff) as u8);
+    }
+
+    #[test]
+    fn qrtr_data_and_resume_tx_codec() {
+        let mut buf = [0u8; 128];
+        let payload = [1u8, 2, 3, 4, 5];
+        let n = qrtr::build_packet(&mut buf, qrtr::QRTR_TYPE_DATA, 1, 0x5001, 5, 20, &payload).unwrap();
+        assert_eq!(n, 40); // 32 + align4(5)
+        let h = qrtr::parse_header(&buf[..n]).unwrap();
+        assert_eq!(h.qtype, qrtr::QRTR_TYPE_DATA);
+        assert_eq!(h.src_node, 1);
+        assert_eq!(h.src_port, 0x5001);
+        assert_eq!(h.dst_node, 5);
+        assert_eq!(h.dst_port, 20);
+        assert_eq!(h.payload, &payload);
+
+        let mut rbuf = [0u8; 52];
+        let rn = qrtr::build_resume_tx(&mut rbuf, 1, 0x5003, 5, 20);
+        assert_eq!(rn, 52);
+        let rh = qrtr::parse_header(&rbuf[..rn]).unwrap();
+        assert_eq!(rh.qtype, qrtr::QRTR_TYPE_RESUME_TX);
+        assert_eq!(u32::from_le_bytes([rh.payload[0], rh.payload[1], rh.payload[2], rh.payload[3]]), 7);
+        assert_eq!(u32::from_le_bytes([rh.payload[4], rh.payload[5], rh.payload[6], rh.payload[7]]), 1);
+        assert_eq!(u32::from_le_bytes([rh.payload[8], rh.payload[9], rh.payload[10], rh.payload[11]]), 0x5003);
     }
 }

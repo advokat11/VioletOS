@@ -1212,7 +1212,12 @@ static struct device_page devices[] = {
 #endif
 #ifdef WAFFLE_WLAN
     // OnePlus 12: apps-smmu CB=40 (PCIe0) and RPMh RSC.
-    {RADIO, 0x150a8000, 0x0c012000, 0}, {RADIO, 0x17a20000, 0x0c013000, 0},
+    {RADIO, 0x150a8000, 0x0c012000, 0},
+#ifdef WAFFLE_ADSP
+    // OnePlus 12: apps-smmu CB=41 (ADSP FastRPC sensorspd SIDs 0x1004/0x1044).
+    {STORAGE, 0x150a9000, 0x0c108000, 0},
+#endif
+    {RADIO, 0x17a20000, 0x0c013000, 0},
 #endif
 #ifdef WAFFLE_POWER
     // OnePlus 12: EPSS CPUfreq domains 0..3 (strictly above TLMM 0x0f1a2000).

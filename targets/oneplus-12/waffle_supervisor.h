@@ -24,6 +24,8 @@ enum {
   WAFFLE_POWER_DIAG_RADIO_VA = 0x0c02a000u,
   WAFFLE_NET2_RADIO_VA = 0x0b000000u,
   WAFFLE_ADSP_DIAG_POWER_VA = 0x09052000u,
+  WAFFLE_ADSP_CB41_POWER_VA = 0x09053000u,
+  WAFFLE_ADSP_FASTRPC_POWER_VA = 0x09a00000u,
   WAFFLE_ADSP_DIAG_STORAGE_VA = 0x0c107000u,
   WAFFLE_ADSP_DIAG_USB_VA = 0x49123000u,
   WAFFLE_ADSP_IPCC_STORAGE_VA = 0x0c105000u,
@@ -148,6 +150,21 @@ static inline void waffle_adsp_init(void) {
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
       check(seL4_ARM_Page_Map(copy, procs[STORAGE].task.pd, WAFFLE_ADSP_IPCC_STORAGE_VA,
                               seL4_AllRights, seL4_ARM_ExecuteNever));
+    } else if (d.pa == 0x150a9000u) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[POWER].task.pd, WAFFLE_ADSP_CB41_POWER_VA,
+                              seL4_CanRead, seL4_ARM_ExecuteNever));
+    } else if (d.pa == 0xb2a00000u) {
+      for (unsigned k = 0; k < d.pieces; k++) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_ARM_Page_Map(copy, procs[POWER].task.pd,
+                                WAFFLE_ADSP_FASTRPC_POWER_VA + ((seL4_Word)k << d.piece_bits),
+                                seL4_AllRights, seL4_ARM_ExecuteNever));
+      }
     } else if (d.pa == 0x81d00000u || d.pa == 0x81e00000u) {
       seL4_Word base_va = WAFFLE_ADSP_SMEM_STORAGE_VA + (d.pa - 0x81d00000u);
       for (unsigned k = 0; k < d.pieces; k++) {

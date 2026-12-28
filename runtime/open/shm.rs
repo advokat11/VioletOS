@@ -1059,6 +1059,13 @@ mod imp {
                     Some(session) => self.app_api_owner(super::super::app_api::Caller::Preview(session), words.next().unwrap_or(""), words),
                     None => String::from("error unavailable\n"),
                 },
+                Some("power") => match words.next() {
+                    None => super::super::powerctl::command(0, "shm", "power"),
+                    Some("accel") if words.next().is_none() => {
+                        super::super::powerctl::command(0, "shm", "power accel")
+                    }
+                    _ => String::from("error unsupported shm query\n"),
+                },
                 _ => String::from("error unsupported shm query\n"),
             }
         }
