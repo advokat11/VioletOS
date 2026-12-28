@@ -762,6 +762,9 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
+  } else if (id == POWER) {
+    for (unsigned i = 1; i <= 8; i++)
+      private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else if (id == FINGERPRINT || id == DISPLAY || id == FILES) {
     // Display overlay painting and Files' directory merge/sort need more
     // than two pages. Files' main/file frames alone use about 5 KiB; keep
@@ -1135,6 +1138,10 @@ static struct device_page devices[] = {
     {RADIO, 0x00152000, 0x0c001000, 0}, {RADIO, 0x0016b000, 0x0c002000, 0},
     {RADIO, 0x0016c000, 0x0c003000, 0},
 #endif
+#ifdef WAFFLE_ADSP
+    // OnePlus 12: IPCC mailbox (strictly between GCC 0x0016c000 and BT UART 0x00898000).
+    {POWER, 0x00406000, 0x09051000, 0},
+#endif
 #ifdef WAFFLE_BT
     // OnePlus 12: QUPv3 SE14 GENI HS-UART (WCN7850 "Hamilton" Bluetooth).
     {RADIO, 0x00898000, 0x0c032000, 0},
@@ -1163,6 +1170,10 @@ static struct device_page devices[] = {
     // OnePlus 12: TSENS0..2 TM, SPMI v7 core/cnfg/obsrvr/chnls (targets/oneplus-12/power.rs).
     {POWER, 0x0c228000, 0x09010000, 0}, {POWER, 0x0c229000, 0x09011000, 0},
     {POWER, 0x0c22a000, 0x09012000, 0},
+#ifdef WAFFLE_ADSP
+    // OnePlus 12: AOSS QMP msgram (between TSENS2 0x0c22a000 and SPMI 0x0c400000).
+    {STORAGE, 0x0c300000, 0x0c106000, 0},
+#endif
     {POWER, 0x0c400000, 0x09020000, 0}, {POWER, 0x0c402000, 0x09021000, 0},
     {POWER, 0x0c42d000, 0x09023000, 0},
     {POWER, 0x0c440000, 0x09030000, 0}, {POWER, 0x0c441000, 0x09031000, 0},
@@ -1216,6 +1227,42 @@ static struct device_page devices[] = {
     {RADIO, 0x81c62000, 0x0c022000, 0}, {RADIO, 0x81c63000, 0x0c023000, 0},
     {RADIO, 0x81c64000, 0x0c024000, 0}, {RADIO, 0x81c65000, 0x0c025000, 0},
     {RADIO, 0x81c66000, 0x0c026000, 0}, {RADIO, 0x81c67000, 0x0c027000, 0},
+#ifdef WAFFLE_ADSP
+    // OnePlus 12: SMEM (2 x 1 MiB uncached; 0x81d00000 is 1 MiB-aligned),
+    // q6_adsp_dtb_region (0x9de80000..0x9df00000, 8 x 64 KiB), and
+    // adspslpi_region (0x9df00000..0xa3180000, 1M + 40x2M + 1M + 8x64K).
+    {POWER, 0x81d00000, 0x09800000, 0, 20}, {POWER, 0x81e00000, 0x09900000, 0, 20},
+    {STORAGE, 0x9de80000, 0x10080000, 0, 16}, {STORAGE, 0x9de90000, 0x10090000, 0, 16},
+    {STORAGE, 0x9dea0000, 0x100a0000, 0, 16}, {STORAGE, 0x9deb0000, 0x100b0000, 0, 16},
+    {STORAGE, 0x9dec0000, 0x100c0000, 0, 16}, {STORAGE, 0x9ded0000, 0x100d0000, 0, 16},
+    {STORAGE, 0x9dee0000, 0x100e0000, 0, 16}, {STORAGE, 0x9def0000, 0x100f0000, 0, 16},
+    {STORAGE, 0x9df00000, 0x10100000, 0, 20},
+    {STORAGE, 0x9e000000, 0x10200000, 0, 21}, {STORAGE, 0x9e200000, 0x10400000, 0, 21},
+    {STORAGE, 0x9e400000, 0x10600000, 0, 21}, {STORAGE, 0x9e600000, 0x10800000, 0, 21},
+    {STORAGE, 0x9e800000, 0x10a00000, 0, 21}, {STORAGE, 0x9ea00000, 0x10c00000, 0, 21},
+    {STORAGE, 0x9ec00000, 0x10e00000, 0, 21}, {STORAGE, 0x9ee00000, 0x11000000, 0, 21},
+    {STORAGE, 0x9f000000, 0x11200000, 0, 21}, {STORAGE, 0x9f200000, 0x11400000, 0, 21},
+    {STORAGE, 0x9f400000, 0x11600000, 0, 21}, {STORAGE, 0x9f600000, 0x11800000, 0, 21},
+    {STORAGE, 0x9f800000, 0x11a00000, 0, 21}, {STORAGE, 0x9fa00000, 0x11c00000, 0, 21},
+    {STORAGE, 0x9fc00000, 0x11e00000, 0, 21}, {STORAGE, 0x9fe00000, 0x12000000, 0, 21},
+    {STORAGE, 0xa0000000, 0x12200000, 0, 21}, {STORAGE, 0xa0200000, 0x12400000, 0, 21},
+    {STORAGE, 0xa0400000, 0x12600000, 0, 21}, {STORAGE, 0xa0600000, 0x12800000, 0, 21},
+    {STORAGE, 0xa0800000, 0x12a00000, 0, 21}, {STORAGE, 0xa0a00000, 0x12c00000, 0, 21},
+    {STORAGE, 0xa0c00000, 0x12e00000, 0, 21}, {STORAGE, 0xa0e00000, 0x13000000, 0, 21},
+    {STORAGE, 0xa1000000, 0x13200000, 0, 21}, {STORAGE, 0xa1200000, 0x13400000, 0, 21},
+    {STORAGE, 0xa1400000, 0x13600000, 0, 21}, {STORAGE, 0xa1600000, 0x13800000, 0, 21},
+    {STORAGE, 0xa1800000, 0x13a00000, 0, 21}, {STORAGE, 0xa1a00000, 0x13c00000, 0, 21},
+    {STORAGE, 0xa1c00000, 0x13e00000, 0, 21}, {STORAGE, 0xa1e00000, 0x14000000, 0, 21},
+    {STORAGE, 0xa2000000, 0x14200000, 0, 21}, {STORAGE, 0xa2200000, 0x14400000, 0, 21},
+    {STORAGE, 0xa2400000, 0x14600000, 0, 21}, {STORAGE, 0xa2600000, 0x14800000, 0, 21},
+    {STORAGE, 0xa2800000, 0x14a00000, 0, 21}, {STORAGE, 0xa2a00000, 0x14c00000, 0, 21},
+    {STORAGE, 0xa2c00000, 0x14e00000, 0, 21}, {STORAGE, 0xa2e00000, 0x15000000, 0, 21},
+    {STORAGE, 0xa3000000, 0x15200000, 0, 20},
+    {STORAGE, 0xa3100000, 0x15300000, 0, 16}, {STORAGE, 0xa3110000, 0x15310000, 0, 16},
+    {STORAGE, 0xa3120000, 0x15320000, 0, 16}, {STORAGE, 0xa3130000, 0x15330000, 0, 16},
+    {STORAGE, 0xa3140000, 0x15340000, 0, 16}, {STORAGE, 0xa3150000, 0x15350000, 0, 16},
+    {STORAGE, 0xa3160000, 0x15360000, 0, 16}, {STORAGE, 0xa3170000, 0x15370000, 0, 16},
+#endif
     {RADIO, 0xb0000000, 0x0d400000, 0, 21}, {RADIO, 0xb0200000, 0x0d600000, 0, 21},
     {RADIO, 0xb0400000, 0x0d800000, 0, 21}, {RADIO, 0xb0600000, 0x0da00000, 0, 21},
     {RADIO, 0xb0800000, 0x0dc00000, 0, 21}, {RADIO, 0xb0a00000, 0x0de00000, 0, 21},
@@ -1233,6 +1280,10 @@ static struct device_page devices[] = {
     // OnePlus 12: 8 MiB FW staging window (STORAGE RW, shared RO to RADIO in waffle_wlan_init).
     {STORAGE, 0xb2200000, 0x0c400000, 0, 21}, {STORAGE, 0xb2400000, 0x0c600000, 0, 21},
     {STORAGE, 0xb2600000, 0x0c800000, 0, 21}, {STORAGE, 0xb2800000, 0x0ca00000, 0, 21},
+#ifdef WAFFLE_ADSP
+    // OnePlus 12: 1 MiB uncached AP System RAM for PAS metadata (adsp_dtb/adsp).
+    {STORAGE, 0xb2a00000, 0x0ce00000, 0, 20},
+#endif
 #endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
@@ -2387,20 +2438,25 @@ static void wire(void) {
                     && !(devices[i].pa >= 0x60000000 && devices[i].pa < 0x60600000)
                     && !(devices[i].pa >= 0xb0000000 && devices[i].pa < 0xb2000000)
 #endif
+#ifdef WAFFLE_ADSP
+                    && !(devices[i].pa >= 0x81d00000 && devices[i].pa < 0x81f00000)
+                    && !(devices[i].pa >= 0x9de80000 && devices[i].pa < 0xa3180000)
+                    && !(devices[i].pa >= 0xb2a00000 && devices[i].pa < 0xb2b00000)
+#endif
                    ) ? seL4_ARM_PageCacheable : 0;
 #endif
-    // A 64 KiB / 1 MiB frame waits unmapped (made at an aligned spare address here) for its process.
+    // A 64 KiB / 1 MiB / non-root frame waits unmapped (made at an aligned spare address here) for its process.
     device(0, devices[i].pa,
-           bits >= 21 ? 0x0d200000 : bits == 20 ? 0x0d000000 : bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 + i * PAGE : devices[i].va, bits);
+           bits >= 21 ? 0x0d200000 : bits == 20 ? 0x0d000000 : bits == 16 ? 0x0c0f0000 : devices[i].id ? 0x0c000000 : devices[i].va, bits);
 #if VM_AARCH64
     devices[i].frame = WINDOW_FIRST;
     devices[i].pieces = WINDOW_COUNT;
     devices[i].piece_bits = window_bits;
-    if (bits >= 16)
+    if (bits >= 16 || devices[i].id)
       for (unsigned k = 0; k < devices[i].pieces; k++) check(seL4_ARM_Page_Unmap(devices[i].frame + k));
 #else
     devices[i].frame = next_slot - 1;
-    if (bits >= 16) check(seL4_ARM_Page_Unmap(devices[i].frame));
+    if (bits >= 16 || devices[i].id) check(seL4_ARM_Page_Unmap(devices[i].frame));
 #endif
   }
 #if VM_AARCH64
@@ -2695,6 +2751,9 @@ static void wire(void) {
 #ifdef WAFFLE_UFS
   waffle_ufs_diag_init();
 #endif
+#ifdef WAFFLE_ADSP
+  waffle_adsp_init();
+#endif
 #ifdef WAFFLE_WLAN
   waffle_wlan_init();
 #endif
@@ -2813,6 +2872,11 @@ static void wire(void) {
 #ifdef WAFFLE_WLAN
         && !(d.pa >= 0x60000000 && d.pa < 0x60600000)
         && !(d.pa >= 0xb0000000 && d.pa < 0xb2000000)
+#endif
+#ifdef WAFFLE_ADSP
+        && !(d.pa >= 0x81d00000 && d.pa < 0x81f00000)
+        && !(d.pa >= 0x9de80000 && d.pa < 0xa3180000)
+        && !(d.pa >= 0xb2a00000 && d.pa < 0xb2b00000)
 #endif
        ) attrs |= seL4_ARM_PageCacheable;
     for (unsigned k = 0; k < d.pieces; k++) {

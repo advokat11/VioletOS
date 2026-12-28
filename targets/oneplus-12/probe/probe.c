@@ -481,6 +481,12 @@ static void start_sel4(u64 fdt, u64 img0, u64 img1) {
             m5[50 + 2 * i] = m3_safe_rd32(bt_addrs[i]);
             m5[51 + 2 * i] = (u32)m3_fault;
         }
+        /* Strictly read-only M8A probe: AOSS QMP, q6_adsp_dtb, adspslpi, PAS_META RAM. */
+        static const u64 m8a_addrs[4] = { 0x0c300000ul, 0x9de80000ul, 0x9df00000ul, 0xb2a00000ul };
+        for (u32 i = 0; i < 4; i++) {
+            m5[56 + 2 * i] = m3_safe_rd32(m8a_addrs[i]);
+            m5[57 + 2 * i] = (u32)m3_fault;
+        }
         cache(WIN(0x4912f000ul), WIN(0x49130000ul), 1);
     }
 #endif

@@ -10,7 +10,7 @@ enum {
   WAFFLE_USB_SLOT_IRQ = 2,
   WAFFLE_USB_SLOT_NOTE = 3,
   WAFFLE_USB_IRQ_BADGE = 1u << 24,
-  WAFFLE_DIAG_VA = 0x0c0d0000u,
+  WAFFLE_DIAG_VA = 0x09080000u,
   WAFFLE_DIAG_USB_VA = 0x4912d000u,
   WAFFLE_DIAG_MAGIC = 0x57414644u, /* "WAFD" */
   WAFFLE_POWER_DIAG_VA = 0x09050000u,
@@ -23,6 +23,11 @@ enum {
   WAFFLE_BT_DIAG_USB_VA = 0x49125000u,
   WAFFLE_POWER_DIAG_RADIO_VA = 0x0c02a000u,
   WAFFLE_NET2_RADIO_VA = 0x0b000000u,
+  WAFFLE_ADSP_DIAG_POWER_VA = 0x09052000u,
+  WAFFLE_ADSP_DIAG_STORAGE_VA = 0x0c107000u,
+  WAFFLE_ADSP_DIAG_USB_VA = 0x49123000u,
+  WAFFLE_ADSP_IPCC_STORAGE_VA = 0x0c105000u,
+  WAFFLE_ADSP_SMEM_STORAGE_VA = 0x0cc00000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
 
@@ -122,6 +127,58 @@ static inline void waffle_ufs_diag_init(void) {
   if (procs[USB_DIAG].task.pd)
     map_shared(uframe, &procs[USB_DIAG].task, WAFFLE_UFS_DIAG_USB_VA, seL4_CanRead);
 #endif
+}
+#endif
+#ifdef WAFFLE_ADSP
+static inline void waffle_adsp_init(void) {
+  if (!procs[STORAGE].task.pd || !procs[POWER].task.pd) return;
+  seL4_CPtr aframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(aframe, &procs[STORAGE].task, WAFFLE_ADSP_DIAG_STORAGE_VA, seL4_AllRights);
+  map_shared(aframe, &procs[POWER].task, WAFFLE_ADSP_DIAG_POWER_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(aframe, &procs[USB_DIAG].task, WAFFLE_ADSP_DIAG_USB_VA, seL4_CanRead);
+#endif
+  /* Share uncached IPCC (4 KiB) and SMEM (2 MiB) frames from devices[] into STORAGE. */
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.pa == 0x00406000u) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, procs[STORAGE].task.pd, WAFFLE_ADSP_IPCC_STORAGE_VA,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+    } else if (d.pa == 0x81d00000u || d.pa == 0x81e00000u) {
+      seL4_Word base_va = WAFFLE_ADSP_SMEM_STORAGE_VA + (d.pa - 0x81d00000u);
+      for (unsigned k = 0; k < d.pieces; k++) {
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_ARM_Page_Map(copy, procs[STORAGE].task.pd,
+                                base_va + ((seL4_Word)k << d.piece_bits),
+                                seL4_AllRights, seL4_ARM_ExecuteNever));
+      }
+    }
+  }
+  /* Mint tightly-scoped badged seL4_CapSMC caps into STORAGE (CAP_BITS free slots 20..25). */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 20, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0xc2000601ul)); /* SCM_INFO_FAST */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 21, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x42000201ul)); /* SCM_PAS_INIT_IMAGE */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 22, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x42000202ul)); /* SCM_PAS_MEM_SETUP */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 23, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x42000205ul)); /* SCM_PAS_AUTH_AND_RESET */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 24, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x00000001ul)); /* QCOM_SCM_INTERRUPTED continuation */
+  check(seL4_CNode_Mint(procs[STORAGE].task.caps, 25, CAP_BITS,
+                        seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
+                        seL4_AllRights, 0x42000206ul)); /* SCM_PAS_SHUTDOWN */
 }
 #endif
 #ifdef WAFFLE_WLAN

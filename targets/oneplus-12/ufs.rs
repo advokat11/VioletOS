@@ -475,6 +475,163 @@ pub fn fat_hash_file_into<R: PartReader>(
     Ok((hasher.finish(), clusters_read))
 }
 
+/// Pure ELF32 Qualcomm split-MDT parser used for ADSP DTB and ADSP PAS loading.
+pub mod elf32_mdt {
+    pub const PT_LOAD: u32 = 1;
+    pub const QCOM_MDT_TYPE_HASH: u32 = 2;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Phdr {
+        pub index: u8,
+        pub p_type: u32,
+        pub p_offset: u32,
+        pub p_paddr: u32,
+        pub p_filesz: u32,
+        pub p_memsz: u32,
+        pub p_flags: u32,
+    }
+
+    impl Phdr {
+        pub const fn empty() -> Self {
+            Self {
+                index: 0,
+                p_type: 0,
+                p_offset: 0,
+                p_paddr: 0,
+                p_filesz: 0,
+                p_memsz: 0,
+                p_flags: 0,
+            }
+        }
+
+        pub const fn is_loadable_non_hash(&self) -> bool {
+            self.p_type == PT_LOAD
+                && ((self.p_flags >> 24) & 7) != QCOM_MDT_TYPE_HASH
+                && self.p_memsz > 0
+        }
+    }
+
+    pub struct ParsedMdt {
+        pub phdrs: [Phdr; 64],
+        pub count: usize,
+        pub min_pa: u32,
+        pub max_pa: u32,
+        pub span: u32,
+        pub load_count: usize,
+    }
+
+    #[inline]
+    fn rd32(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    #[inline]
+    fn rd16(b: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([b[off], b[off + 1]])
+    }
+
+    pub fn parse(mdt: &[u8], region_size: u32) -> Result<ParsedMdt, u32> {
+        if mdt.len() < 52 || &mdt[0..4] != b"\x7fELF" || mdt[4] != 1 {
+            return Err(0x401);
+        }
+        let phoff = rd32(mdt, 28) as usize;
+        let phentsize = rd16(mdt, 42) as usize;
+        let phnum = rd16(mdt, 44) as usize;
+        if phentsize < 32 || phnum == 0 || phnum > 64 {
+            return Err(0x402);
+        }
+        let table_end = phoff
+            .checked_add(phnum.checked_mul(phentsize).ok_or(0x403u32)?)
+            .ok_or(0x403u32)?;
+        if table_end > mdt.len() {
+            return Err(0x404);
+        }
+        let mut phdrs = [Phdr::empty(); 64];
+        let mut min_pa = u32::MAX;
+        let mut max_pa = 0u32;
+        let mut load_count = 0usize;
+
+        for i in 0..phnum {
+            let o = phoff + i * phentsize;
+            let p = Phdr {
+                index: i as u8,
+                p_type: rd32(mdt, o),
+                p_offset: rd32(mdt, o + 4),
+                p_paddr: rd32(mdt, o + 12),
+                p_filesz: rd32(mdt, o + 16),
+                p_memsz: rd32(mdt, o + 20),
+                p_flags: rd32(mdt, o + 24),
+            };
+            phdrs[i] = p;
+            if p.is_loadable_non_hash() {
+                if p.p_filesz > p.p_memsz {
+                    return Err(0x405);
+                }
+                let end = p
+                    .p_paddr
+                    .checked_add(p.p_memsz)
+                    .ok_or(0x406u32)?;
+                let aligned_end = (end.checked_add(0xfff).ok_or(0x406u32)?) & !0xfff;
+                if p.p_paddr < min_pa {
+                    min_pa = p.p_paddr;
+                }
+                if aligned_end > max_pa {
+                    max_pa = aligned_end;
+                }
+                load_count += 1;
+            }
+        }
+        if load_count == 0 || max_pa < min_pa {
+            return Err(0x407);
+        }
+        let span = max_pa - min_pa;
+        if span == 0 || span > region_size {
+            return Err(0x408);
+        }
+        Ok(ParsedMdt {
+            phdrs,
+            count: phnum,
+            min_pa,
+            max_pa,
+            span,
+            load_count,
+        })
+    }
+}
+
+pub fn fat_read_file_into<R: PartReader>(
+    r: &mut R,
+    bpb: &FatBpb,
+    entry: &FatEntry,
+    scratch: &mut [u8],
+    mut on_chunk: impl FnMut(&[u8]),
+) -> Result<u32, ()> {
+    let clus_bytes = u64::from(bpb.sec_per_clus) * u64::from(bpb.bytes_per_sector);
+    let mut rem = u64::from(entry.size);
+    let mut clus = entry.first_cluster;
+    let mut clusters_read = 0u32;
+    let max_clusters = (rem + clus_bytes - 1) / clus_bytes + 4;
+    while rem > 0 {
+        if u64::from(clusters_read) >= max_clusters {
+            return Err(());
+        }
+        let base = cluster_offset(bpb, clus);
+        let mut pos = 0u64;
+        while pos < clus_bytes && rem > 0 {
+            let want = (clus_bytes - pos).min(rem).min(scratch.len() as u64) as usize;
+            r.read_bytes(base + pos, &mut scratch[..want])?;
+            on_chunk(&scratch[..want]);
+            pos += want as u64;
+            rem -= want as u64;
+        }
+        clusters_read += 1;
+        if rem > 0 {
+            clus = fat_next_cluster(r, bpb, clus)?.ok_or(())?;
+        }
+    }
+    Ok(clusters_read)
+}
+
 pub fn fat_hash_file<R: PartReader>(
     r: &mut R,
     bpb: &FatBpb,
@@ -1089,6 +1246,7 @@ mod hw {
         diag(1, 6); // super_ok
 
         // Read-only FAT lookup + SHA-256 of modem_b:image/kiwi/amss20.bin.
+        let mut adsp_bpb: Option<FatBpb> = None;
         if let Some(mb) = modem_b {
             host.lun = 4;
             let mut reader = UfsPartReader {
@@ -1258,6 +1416,7 @@ mod hw {
                                 diag(125, bt_nvm_len as u32);
                             }
                             diag(1, 8); // DONE!
+                            adsp_bpb = Some(bpb);
                         } else {
                             diag(2, 0x303);
                         }
@@ -1274,6 +1433,18 @@ mod hw {
             diag(2, 0x304);
         }
 
+        if let (Some(mb), Some(bpb)) = (modem_b, adsp_bpb) {
+            host.lun = 4;
+            let mut adsp_reader = UfsPartReader {
+                host: &mut host,
+                part_base_bytes: mb.first_lba * BLOCK as u64,
+                cached_lba: 0,
+                cache_valid: false,
+                cache: [0u8; BLOCK],
+            };
+            adsp_pas_boot(&mut adsp_reader, &bpb);
+        }
+
         diag(4, host.scsi_reads);
         diag(81, (host.bytes_read / 1024) as u32);
         let f = freq();
@@ -1281,6 +1452,616 @@ mod hw {
         diag(84, host.last_ocs_resp);
         diag(85, host.last_sense);
         snapshot_smmu_faults();
+    }
+
+    // ========================================================================
+    // M8A: Strictly read-only ADSP PAS boot (adsp_dtb PID 0x24 + adsp PID 1)
+    // ========================================================================
+    extern "C" {
+        fn waffle_pas_smc(
+            slot: u32,
+            cont_slot: u32,
+            x0: u64,
+            x1: u64,
+            x2: u64,
+            x3: u64,
+            x4: u64,
+            x5: u64,
+            out_x1: *mut u64,
+            out_x2: *mut u64,
+            out_x3: *mut u64,
+        ) -> u64;
+    }
+
+    const ADSP_DIAG_VA: usize = 0x0c10_7000;
+    const IPCC_VA: usize = 0x0c10_5000;
+    const QMP_VA: usize = 0x0c10_6000;
+    const SMEM_VA: usize = 0x0cc0_0000;
+    const PAS_META_VA: usize = 0x0ce0_0000; // PA 0xb2a0_0000..0xb2b0_0000 (1 MiB uncached AP RAM)
+
+    const DTB_META_OFF: usize = 0x0000_0000;
+    const DTB_META_PA: u64 = 0xb2a0_0000;
+    const ADSP_META_OFF: usize = 0x0001_0000;
+    const ADSP_META_PA: u64 = 0xb2a1_0000;
+    const DTB_LOAD_VA: usize = 0x1008_0000; // PA 0x9de8_0000..0x9df0_0000 (512 KiB uncached)
+    const DTB_LOAD_PA: u64 = 0x9de8_0000;
+    const DTB_MAX_SPAN: u32 = 0x0008_0000;
+    const ADSP_LOAD_VA: usize = 0x1010_0000; // PA 0x9df0_0000..0xa318_0000 (82.5 MiB uncached)
+    const ADSP_LOAD_PA: u64 = 0x9df0_0000;
+    const ADSP_MAX_SPAN: u32 = 0x0528_0000;
+
+    const SMC_SLOT_INFO: u32 = 20;
+    const SMC_SLOT_INIT: u32 = 21;
+    const SMC_SLOT_MEM: u32 = 22;
+    const SMC_SLOT_AUTH: u32 = 23;
+    const SMC_SLOT_CONT: u32 = 24;
+
+    const ADSP_DIAG_MAGIC: u32 = 0x3153_4441; // "ADS1"
+
+    #[inline(always)]
+    fn adiag(w: usize, v: u32) {
+        unsafe { ((ADSP_DIAG_VA + w * 4) as *mut u32).write_volatile(v) };
+    }
+
+    #[inline(always)]
+    fn now_ms() -> u32 {
+        let f = freq();
+        if f > 0 { (counter() * 1000 / f) as u32 } else { 0 }
+    }
+
+    fn delay_ms(ms: u32) {
+        let f = freq();
+        if f == 0 {
+            return;
+        }
+        let ticks = (f * u64::from(ms)) / 1000;
+        let t0 = counter();
+        while counter().wrapping_sub(t0) < ticks {
+            unsafe { core::arch::asm!("yield", options(nostack, nomem, preserves_flags)) };
+        }
+    }
+
+    fn write_uncached(mut dst: usize, src: &[u8]) {
+        let mut i = 0usize;
+        while i < src.len() && (dst & 3) != 0 {
+            unsafe { (dst as *mut u8).write_volatile(src[i]) };
+            dst += 1;
+            i += 1;
+        }
+        while src.len() - i >= 4 {
+            let w = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+            unsafe { (dst as *mut u32).write_volatile(w) };
+            dst += 4;
+            i += 4;
+        }
+        while i < src.len() {
+            unsafe { (dst as *mut u8).write_volatile(src[i]) };
+            dst += 1;
+            i += 1;
+        }
+    }
+
+    fn zero_uncached(mut dst: usize, mut len: usize) {
+        while len > 0 && (dst & 3) != 0 {
+            unsafe { (dst as *mut u8).write_volatile(0) };
+            dst += 1;
+            len -= 1;
+        }
+        while len >= 4 {
+            unsafe { (dst as *mut u32).write_volatile(0) };
+            dst += 4;
+            len -= 4;
+        }
+        while len > 0 {
+            unsafe { (dst as *mut u8).write_volatile(0) };
+            dst += 1;
+            len -= 1;
+        }
+    }
+
+    fn qmp_kick_aop() {
+        dsb();
+        unsafe { ((IPCC_VA + 0x0c) as *mut u32).write_volatile(0) }; // client=0 (AOP), sig=0
+        dsb();
+    }
+
+    fn qmp_toggle_adsp_load_state() -> u32 {
+        let magic = rd(QMP_VA + 0x00);
+        adiag(6, magic);
+        if magic != 0x4d41_494c {
+            return 1; // bad magic
+        }
+        let ver = rd(QMP_VA + 0x04);
+        if ver != 1 {
+            return 2; // bad version
+        }
+        let ulink = rd(QMP_VA + 0x0c);
+        adiag(7, ulink);
+        wr(QMP_VA + 0x10, ulink); // ack ucore link
+        wr(QMP_VA + 0x24, 0x0000_ffff); // mcore link up
+        qmp_kick_aop();
+        let mut ok = false;
+        for _ in 0..200 {
+            if rd(QMP_VA + 0x28) == 0x0000_ffff {
+                ok = true;
+                break;
+            }
+            delay_ms(1);
+        }
+        if !ok {
+            return 3; // link ack timeout
+        }
+        wr(QMP_VA + 0x2c, 0x0000_ffff); // mcore ch up
+        qmp_kick_aop();
+        ok = false;
+        for _ in 0..200 {
+            let uch = rd(QMP_VA + 0x14);
+            adiag(8, uch);
+            if uch == 0x0000_ffff {
+                ok = true;
+                break;
+            }
+            delay_ms(1);
+        }
+        if !ok {
+            return 4; // ucore ch timeout
+        }
+        wr(QMP_VA + 0x18, 0x0000_ffff); // ack ucore ch
+        qmp_kick_aop();
+        ok = false;
+        for _ in 0..200 {
+            if rd(QMP_VA + 0x30) == 0x0000_ffff {
+                ok = true;
+                break;
+            }
+            delay_ms(1);
+        }
+        if !ok {
+            return 5; // ch ack timeout
+        }
+        let mbox_sz = rd(QMP_VA + 0x34) as usize;
+        let mbox_off = rd(QMP_VA + 0x38) as usize;
+        if mbox_sz < 68 || mbox_off + 68 > 0x400 {
+            return 6;
+        }
+        let mut msg = [0u8; 64];
+        let s = b"{class: image, res: load_state, name: adsp, val: on}";
+        msg[..s.len()].copy_from_slice(s);
+        for w in 0..16 {
+            let word = u32::from_le_bytes([msg[4 * w], msg[4 * w + 1], msg[4 * w + 2], msg[4 * w + 3]]);
+            wr(QMP_VA + mbox_off + 4 + 4 * w, word);
+        }
+        wr(QMP_VA + mbox_off, 64);
+        let _ = rd(QMP_VA + mbox_off);
+        qmp_kick_aop();
+        for _ in 0..200 {
+            let rem = rd(QMP_VA + mbox_off);
+            adiag(9, rem);
+            if rem == 0 {
+                return 0; // ok
+            }
+            delay_ms(1);
+        }
+        7 // send ack timeout
+    }
+
+    fn smem_prealloc() -> Result<(), u32> {
+        const SMEM_SIZE: usize = 0x0020_0000;
+        const PTABLE: usize = SMEM_SIZE - 4096;
+        if rd(SMEM_VA + PTABLE) != 0x434f_5424 {
+            return Err(0x501);
+        }
+        let num = rd(SMEM_VA + PTABLE + 8) as usize;
+        if num > 64 {
+            return Err(0x502);
+        }
+        let mut found: Option<(usize, usize)> = None;
+        for i in 0..num {
+            let e = SMEM_VA + PTABLE + 32 + i * 48;
+            let off = rd(e) as usize;
+            let size = rd(e + 4) as usize;
+            let h0 = unsafe { ((e + 12) as *const u16).read_volatile() };
+            let h1 = unsafe { ((e + 14) as *const u16).read_volatile() };
+            if ((h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0)) && off + size <= SMEM_SIZE && size >= 32 {
+                if rd(SMEM_VA + off) == 0x5452_5024 {
+                    found = Some((off, size));
+                    break;
+                }
+            }
+        }
+        let (poff, psize) = found.ok_or(0x503u32)?;
+        adiag(19, 1);
+        adiag(20, poff as u32);
+        adiag(21, psize as u32);
+
+        let desc_off = smem_alloc_item(poff, psize, 478, 32)?;
+        let tx_off = smem_alloc_item(poff, psize, 479, 16384)?;
+        adiag(22, desc_off as u32);
+        adiag(23, tx_off as u32);
+        Ok(())
+    }
+
+    fn smem_find_item(poff: usize, psize: usize, item: u16) -> Option<(usize, usize)> {
+        let base = SMEM_VA + poff;
+        let free_u = rd(base + 12) as usize;
+        if free_u < 32 || free_u > psize {
+            return None;
+        }
+        let mut cur = 32usize;
+        while cur + 16 <= free_u {
+            let canary = unsafe { ((base + cur) as *const u16).read_volatile() };
+            if canary != 0xa5a5 {
+                break;
+            }
+            let it = unsafe { ((base + cur + 2) as *const u16).read_volatile() };
+            let sz = rd(base + cur + 4) as usize;
+            let pad_d = unsafe { ((base + cur + 8) as *const u16).read_volatile() } as usize;
+            let pad_h = unsafe { ((base + cur + 10) as *const u16).read_volatile() } as usize;
+            let data_off = cur.checked_add(16)?.checked_add(pad_h)?;
+            let next = data_off.checked_add(sz)?;
+            if next <= cur || next > free_u {
+                break;
+            }
+            if it == item {
+                return Some((poff + data_off, sz.saturating_sub(pad_d)));
+            }
+            cur = next;
+        }
+        None
+    }
+
+    fn smem_alloc_item(poff: usize, psize: usize, item: u16, size: usize) -> Result<usize, u32> {
+        if let Some((off, _)) = smem_find_item(poff, psize, item) {
+            return Ok(off);
+        }
+        let base = SMEM_VA + poff;
+        let free_u = rd(base + 12) as usize;
+        let free_c = rd(base + 16) as usize;
+        let aligned = (size + 7) & !7;
+        let alloc_sz = 16 + aligned;
+        if free_u < 32 || free_u > free_c || free_c > psize || free_u + alloc_sz > free_c {
+            return Err(0x504);
+        }
+        let h = base + free_u;
+        zero_uncached(h + 16, aligned);
+        unsafe {
+            (h as *mut u16).write_volatile(0xa5a5);
+            ((h + 2) as *mut u16).write_volatile(item);
+            ((h + 4) as *mut u32).write_volatile(aligned as u32);
+            ((h + 8) as *mut u16).write_volatile((aligned - size) as u16);
+            ((h + 10) as *mut u16).write_volatile(0);
+            ((h + 12) as *mut u32).write_volatile(0);
+        }
+        dsb();
+        wr(base + 12, (free_u + alloc_sz) as u32);
+        Ok(poff + free_u + 16)
+    }
+
+    fn format_seg_name(prefix: &[u8], idx: u8, out: &mut [u8; 16]) -> usize {
+        let mut n = 0usize;
+        for &c in prefix {
+            out[n] = c;
+            n += 1;
+        }
+        out[n] = b'.';
+        out[n + 1] = b'b';
+        out[n + 2] = b'0' + (idx / 10);
+        out[n + 3] = b'0' + (idx % 10);
+        n + 4
+    }
+
+    fn adsp_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
+        let t0 = now_ms();
+        for i in 0..32 {
+            adiag(i, 0);
+        }
+        adiag(0, ADSP_DIAG_MAGIC);
+        adiag(1, 1);
+
+        // Warm-restart guard: if ADSP already brought up SMEM RX FIFO (item 480) in gen 1,
+        // NEVER touch DTB_LOAD_VA / ADSP_LOAD_VA or re-invoke PAS SMCs.
+        {
+            const SMEM_SIZE: usize = 0x0020_0000;
+            const PTABLE: usize = SMEM_SIZE - 4096;
+            if rd(SMEM_VA + PTABLE) == 0x434f_5424 {
+                let num = rd(SMEM_VA + PTABLE + 8) as usize;
+                if num <= 64 {
+                    for i in 0..num {
+                        let e = SMEM_VA + PTABLE + 32 + i * 48;
+                        let poff = rd(e) as usize;
+                        let psize = rd(e + 4) as usize;
+                        let h0 = unsafe { ((e + 12) as *const u16).read_volatile() };
+                        let h1 = unsafe { ((e + 14) as *const u16).read_volatile() };
+                        if ((h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0))
+                            && poff + psize <= SMEM_SIZE
+                            && psize >= 32
+                            && rd(SMEM_VA + poff) == 0x5452_5024
+                        {
+                            if let Some((_, rx_sz)) = smem_find_item(poff, psize, 480) {
+                                if rx_sz >= 4096 {
+                                    adiag(19, 1);
+                                    adiag(20, poff as u32);
+                                    adiag(21, psize as u32);
+                                    if let Some((doff, _)) = smem_find_item(poff, psize, 478) {
+                                        adiag(22, doff as u32);
+                                    }
+                                    if let Some((toff, _)) = smem_find_item(poff, psize, 479) {
+                                        adiag(23, toff as u32);
+                                    }
+                                    adiag(29, rx_sz as u32);
+                                    adiag(30, now_ms().wrapping_sub(t0));
+                                    adiag(1, 10);
+                                    return;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Check PAS availability.
+        let (mut r1, mut r2, mut r3) = (0u64, 0u64, 0u64);
+        let rc = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_INFO, SMC_SLOT_CONT,
+                0xc200_0601, 1, 0x0200_0201, 0, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(4, r1 as u32);
+        if rc != 0 || r1 != 1 {
+            adiag(2, 0x100);
+            adiag(3, if rc != 0 { rc as u32 } else { r1 as u32 });
+            return;
+        }
+        adiag(1, 2);
+
+        // 2. AOSS QMP load_state=on (best-effort diagnostic + power vote).
+        let qmp_rc = qmp_toggle_adsp_load_state();
+        adiag(5, qmp_rc);
+        adiag(1, 3);
+
+        // 3. Load & authenticate adsp_dtb.mdt (PAS ID 0x24).
+        // Keep large transfer buffers in .bss instead of STORAGE's 128 KiB stack.
+        static mut ADSP_MDT_BUF: [u8; 16384] = [0u8; 16384];
+        static mut ADSP_SCRATCH: [u8; 65536] = [0u8; 65536];
+        let mdt_buf: &mut [u8; 16384] = unsafe { &mut *core::ptr::addr_of_mut!(ADSP_MDT_BUF) };
+        let scratch: &mut [u8; 65536] = unsafe { &mut *core::ptr::addr_of_mut!(ADSP_SCRATCH) };
+
+        let dtb_ent = match fat_lookup_path(reader, bpb, &[b"image", b"adsp_dtb.mdt"]) {
+            Ok(e) if (e.size as usize) <= mdt_buf.len() => e,
+            _ => { adiag(2, 0x201); return; }
+        };
+        let mut dtb_mdt_len = 0usize;
+        if fat_read_file_into(reader, bpb, &dtb_ent, scratch, |chunk| {
+            let n = chunk.len().min(mdt_buf.len() - dtb_mdt_len);
+            mdt_buf[dtb_mdt_len..dtb_mdt_len + n].copy_from_slice(&chunk[..n]);
+            dtb_mdt_len += n;
+        }).is_err() {
+            adiag(2, 0x202);
+            return;
+        }
+        let dtb_parsed = match elf32_mdt::parse(&mdt_buf[..dtb_mdt_len], DTB_MAX_SPAN) {
+            Ok(p) => p,
+            Err(e) => { adiag(2, e); return; }
+        };
+        write_uncached(PAS_META_VA + DTB_META_OFF, &mdt_buf[..dtb_mdt_len]);
+        dsb();
+        adiag(13, dtb_parsed.span);
+
+        let dtb_init = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_INIT, SMC_SLOT_CONT,
+                0x4200_0201, 0x82, 0x24, DTB_META_PA, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(10, if dtb_init != 0 { dtb_init as u32 } else { r1 as u32 });
+        if dtb_init != 0 || r1 != 0 {
+            adiag(2, 0x203);
+            adiag(3, if dtb_init != 0 { dtb_init as u32 } else { r1 as u32 });
+            return;
+        }
+        let dtb_mem = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_MEM, SMC_SLOT_CONT,
+                0x4200_0202, 0x3, 0x24, DTB_LOAD_PA, u64::from(dtb_parsed.span), 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(11, if dtb_mem != 0 { dtb_mem as u32 } else { r1 as u32 });
+        if dtb_mem != 0 || r1 != 0 {
+            adiag(2, 0x204);
+            adiag(3, if dtb_mem != 0 { dtb_mem as u32 } else { r1 as u32 });
+            return;
+        }
+        let mut dtb_bytes = 0u32;
+        for i in 0..dtb_parsed.count {
+            let ph = dtb_parsed.phdrs[i];
+            if !ph.is_loadable_non_hash() {
+                continue;
+            }
+            let off = (ph.p_paddr - dtb_parsed.min_pa) as usize;
+            if ph.p_filesz > 0 {
+                let mut name = [0u8; 16];
+                let nlen = format_seg_name(b"adsp_dtb", ph.index, &mut name);
+                let sent = match fat_lookup_path(reader, bpb, &[b"image", &name[..nlen]]) {
+                    Ok(e) => e,
+                    Err(()) => { adiag(2, 0x205); return; }
+                };
+                let mut pos = 0usize;
+                if fat_read_file_into(reader, bpb, &sent, scratch, |chunk| {
+                    let take = chunk.len().min((ph.p_filesz as usize).saturating_sub(pos));
+                    write_uncached(DTB_LOAD_VA + off + pos, &chunk[..take]);
+                    pos += take;
+                }).is_err() {
+                    adiag(2, 0x206);
+                    return;
+                }
+                dtb_bytes = dtb_bytes.wrapping_add(pos as u32);
+            }
+            if ph.p_memsz > ph.p_filesz {
+                zero_uncached(DTB_LOAD_VA + off + ph.p_filesz as usize, (ph.p_memsz - ph.p_filesz) as usize);
+            }
+        }
+        adiag(14, dtb_bytes);
+        adiag(1, 4);
+        dsb();
+        let dtb_auth = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_AUTH, SMC_SLOT_CONT,
+                0x4200_0205, 0x1, 0x24, 0, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(12, if dtb_auth != 0 { dtb_auth as u32 } else { r1 as u32 });
+        if dtb_auth != 0 || r1 != 0 {
+            adiag(2, 0x207);
+            adiag(3, if dtb_auth != 0 { dtb_auth as u32 } else { r1 as u32 });
+            return;
+        }
+        adiag(1, 5);
+
+        // 4. Load adsp.mdt + all PT_LOAD non-hash segments (PAS ID 1).
+        let t_load = now_ms();
+        let adsp_ent = match fat_lookup_path(reader, bpb, &[b"image", b"adsp.mdt"]) {
+            Ok(e) if (e.size as usize) <= mdt_buf.len() => e,
+            _ => { adiag(2, 0x301); return; }
+        };
+        let mut adsp_mdt_len = 0usize;
+        if fat_read_file_into(reader, bpb, &adsp_ent, scratch, |chunk| {
+            let n = chunk.len().min(mdt_buf.len() - adsp_mdt_len);
+            mdt_buf[adsp_mdt_len..adsp_mdt_len + n].copy_from_slice(&chunk[..n]);
+            adsp_mdt_len += n;
+        }).is_err() {
+            adiag(2, 0x302);
+            return;
+        }
+        let adsp_parsed = match elf32_mdt::parse(&mdt_buf[..adsp_mdt_len], ADSP_MAX_SPAN) {
+            Ok(p) => p,
+            Err(e) => { adiag(2, e); return; }
+        };
+        write_uncached(PAS_META_VA + ADSP_META_OFF, &mdt_buf[..adsp_mdt_len]);
+        dsb();
+        adiag(18, adsp_parsed.span);
+
+        let a_init = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_INIT, SMC_SLOT_CONT,
+                0x4200_0201, 0x82, 1, ADSP_META_PA, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(24, if a_init != 0 { a_init as u32 } else { r1 as u32 });
+        if a_init != 0 || r1 != 0 {
+            adiag(2, 0x303);
+            adiag(3, if a_init != 0 { a_init as u32 } else { r1 as u32 });
+            return;
+        }
+        let a_mem = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_MEM, SMC_SLOT_CONT,
+                0x4200_0202, 0x3, 1, ADSP_LOAD_PA, u64::from(adsp_parsed.span), 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(25, if a_mem != 0 { a_mem as u32 } else { r1 as u32 });
+        if a_mem != 0 || r1 != 0 {
+            adiag(2, 0x304);
+            adiag(3, if a_mem != 0 { a_mem as u32 } else { r1 as u32 });
+            return;
+        }
+
+        let mut total_bytes = 0u32;
+        let mut loaded_segs = 0u32;
+        for i in 0..adsp_parsed.count {
+            let ph = adsp_parsed.phdrs[i];
+            if !ph.is_loadable_non_hash() {
+                continue;
+            }
+            let off = (ph.p_paddr - adsp_parsed.min_pa) as usize;
+            if ph.p_filesz > 0 {
+                let mut name = [0u8; 16];
+                let nlen = format_seg_name(b"adsp", ph.index, &mut name);
+                let sent = match fat_lookup_path(reader, bpb, &[b"image", &name[..nlen]]) {
+                    Ok(e) => e,
+                    Err(()) => { adiag(2, 0x305); adiag(3, u32::from(ph.index)); return; }
+                };
+                let mut pos = 0usize;
+                let r = fat_read_file_into(reader, bpb, &sent, scratch, |chunk| {
+                    let take = chunk.len().min((ph.p_filesz as usize).saturating_sub(pos));
+                    write_uncached(ADSP_LOAD_VA + off + pos, &chunk[..take]);
+                    pos += take;
+                });
+                if r.is_err() {
+                    adiag(2, 0x306);
+                    adiag(3, u32::from(ph.index));
+                    return;
+                }
+                total_bytes = total_bytes.wrapping_add(pos as u32);
+            }
+            if ph.p_memsz > ph.p_filesz {
+                zero_uncached(
+                    ADSP_LOAD_VA + off + ph.p_filesz as usize,
+                    (ph.p_memsz - ph.p_filesz) as usize,
+                );
+            }
+            loaded_segs += 1;
+        }
+        adiag(15, loaded_segs);
+        adiag(16, total_bytes);
+        adiag(17, now_ms().wrapping_sub(t_load));
+        adiag(1, 6);
+
+        // 5. Pre-allocate SMEM GLINK descriptor (478) & TX FIFO (479) in partition (0, 2).
+        if let Err(e) = smem_prealloc() {
+            adiag(2, e);
+            return;
+        }
+        adiag(1, 7);
+
+        // 6. Authenticate and release ADSP (PAS ID 1). NEVER touch ADSP_WIN_VA afterwards!
+        dsb();
+        let a_auth = unsafe {
+            waffle_pas_smc(
+                SMC_SLOT_AUTH, SMC_SLOT_CONT,
+                0x4200_0205, 0x1, 1, 0, 0, 0,
+                &mut r1, &mut r2, &mut r3,
+            )
+        };
+        adiag(26, if a_auth != 0 { a_auth as u32 } else { r1 as u32 });
+        if a_auth != 0 || r1 != 0 {
+            adiag(2, 0x307);
+            adiag(3, if a_auth != 0 { a_auth as u32 } else { r1 as u32 });
+            return;
+        }
+        adiag(1, 8);
+
+        // 7. Poll SMEM for ADSP boot sign-of-life (FIFO_1 item 480 / SMP2P item 429).
+        let t_wait = now_ms();
+        let poff = unsafe { ((ADSP_DIAG_VA + 20 * 4) as *const u32).read_volatile() } as usize;
+        let psize = unsafe { ((ADSP_DIAG_VA + 21 * 4) as *const u32).read_volatile() } as usize;
+        let mut rx_len = 0u32;
+        let mut smp2p = 0u32;
+        for _ in 0..300 {
+            if let Some((_, sz)) = smem_find_item(poff, psize, 480) {
+                rx_len = sz as u32;
+                break;
+            }
+            if let Some((soff, ssz)) = smem_find_item(poff, psize, 429) {
+                if ssz >= 4 {
+                    smp2p = rd(SMEM_VA + soff);
+                }
+            }
+            delay_ms(10);
+        }
+        adiag(27, now_ms().wrapping_sub(t_wait));
+        adiag(28, smp2p);
+        adiag(29, rx_len);
+        adiag(30, now_ms().wrapping_sub(t0));
+        adiag(1, 10); // ADSP UP!
     }
 }
 
@@ -1441,5 +2222,40 @@ mod tests {
         let mut expected = sha256::Sha256::new();
         expected.update(b"test");
         assert_eq!(digest, expected.finish());
+    }
+
+    #[test]
+    fn elf32_mdt_dtb_and_adsp_segments() {
+        // Synthetic 4-phdr ELF32: ph0=null, ph1=load, ph2=load(bss only), ph3=hash
+        let mut mdt = vec![0u8; 52 + 4 * 32];
+        mdt[0..4].copy_from_slice(b"\x7fELF");
+        mdt[4] = 1; // ELF32
+        mdt[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        mdt[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        mdt[44..46].copy_from_slice(&4u16.to_le_bytes());  // e_phnum
+
+        let put_ph = |b: &mut [u8], idx: usize, ty: u32, off: u32, pa: u32, fsz: u32, msz: u32, fl: u32| {
+            let o = 52 + idx * 32;
+            b[o..o + 4].copy_from_slice(&ty.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&off.to_le_bytes());
+            b[o + 12..o + 16].copy_from_slice(&pa.to_le_bytes());
+            b[o + 16..o + 20].copy_from_slice(&fsz.to_le_bytes());
+            b[o + 20..o + 24].copy_from_slice(&msz.to_le_bytes());
+            b[o + 24..o + 28].copy_from_slice(&fl.to_le_bytes());
+        };
+        put_ph(&mut mdt, 0, 0, 0, 0, 0x94, 0, 0x700_0000);
+        put_ph(&mut mdt, 1, 1, 0x1000, 0x9df0_0000, 0x5228, 0x6000, 0x800_0005);
+        put_ph(&mut mdt, 2, 1, 0x6000, 0x9df0_6000, 0, 0x10000, 0x800_0006);
+        put_ph(&mut mdt, 3, 0, 0, 0, 0xf38, 0xf38, 0x200_0000);
+
+        let parsed = elf32_mdt::parse(&mdt, 0x0528_0000).unwrap();
+        assert_eq!(parsed.load_count, 2);
+        assert_eq!(parsed.min_pa, 0x9df0_0000);
+        assert_eq!(parsed.span, 0x1_6000);
+        assert!(parsed.phdrs[1].is_loadable_non_hash());
+        assert!(parsed.phdrs[2].is_loadable_non_hash());
+        assert!(!parsed.phdrs[3].is_loadable_non_hash());
+        // Region too small fails cleanly.
+        assert!(elf32_mdt::parse(&mdt, 0x1000).is_err());
     }
 }

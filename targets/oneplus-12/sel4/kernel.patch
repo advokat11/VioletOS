@@ -53,7 +53,7 @@ diff -ruN a/src/arch/arm/64/c_traps.c b/src/arch/arm/64/c_traps.c
 diff -ruN a/src/arch/arm/64/idle.c b/src/arch/arm/64/idle.c
 --- a/src/arch/arm/64/idle.c	2026-12-27 19:50:49.471870200 +0300
 +++ b/src/arch/arm/64/idle.c	2026-12-27 19:50:49.479870390 +0300
-@@ -7,19 +7,70 @@
+@@ -7,19 +7,71 @@
  #include <config.h>
  #include <mode/machine.h>
  #include <api/debug.h>
@@ -91,10 +91,11 @@ diff -ruN a/src/arch/arm/64/idle.c b/src/arch/arm/64/idle.c
 +    if (violet_alive) {
 +        printf("\nOK: planned stop, rebooting\n");
 +    } else {
-+        printf("\nESR %x PC %x FAR %x\n", (unsigned int)esr, (unsigned int)elr, (unsigned int)far);
++        printf("A %x %x B %x %x\n", (unsigned int)violet_regs[2], (unsigned int)violet_regs[3],
++               (unsigned int)violet_regs[4], (unsigned int)violet_regs[5]);
 +        printf("SP %x LR %x\n", (unsigned int)violet_regs[0], (unsigned int)violet_regs[1]);
-+        printf("A %x %x\n", (unsigned int)violet_regs[2], (unsigned int)violet_regs[3]);
-+        printf("B %x %x\n", (unsigned int)violet_regs[4], (unsigned int)violet_regs[5]);
++        printf("ESR %x PC %x\n", (unsigned int)esr, (unsigned int)elr);
++        printf("FAR %x %x\n", (unsigned int)(far >> 32), (unsigned int)far);
 +    }
 +    violet_fb_big();
  #endif

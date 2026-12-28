@@ -9,10 +9,11 @@ mod usb;
 use usb::PAGE;
 
 /// Address, length, whether the computer may write (system/supervisor/supervisor.c maps them).
-pub const WINDOWS: [(u32, u32, bool); 14] = [
+pub const WINDOWS: [(u32, u32, bool); 15] = [
     (0x4910_0000, 0x1_1000, true),   // installs (tools/emulator_push.py)
     (0x4912_0000, 0x2000, true),     // touches for Display
     (0x4912_2000, 0x1000, false),    // what Display took
+    (0x4912_3000, 0x1000, false),    // M8 ADSP PAS/SMEM/GLINK/battmgr diagnostics (WAFFLE_ADSP)
     (0x4912_4000, 0x1000, true),     // commands for the Open Runtime: the header
     (0x4912_5000, 0x1000, false),    // M6 WCN7850 BT HCI1 diagnostics (WAFFLE_BT)
     (0x4912_6000, 0x1000, false),    // M3 read-only UFS/GPT/FAT diagnostics (WAFFLE_UFS)

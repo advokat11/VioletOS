@@ -98,6 +98,7 @@ def build_radio_net_objects(out, common, run):
         *net_common,
         "-I", hostap_root,
         "-I", hostap_root / "utils",
+        "-I", bearssl / "inc",
         "-Dos_snprintf=station_format_disabled",
         "-Dbswap_16=__builtin_bswap16",
         "-Dbswap_32=__builtin_bswap32",
@@ -116,6 +117,7 @@ def build_radio_net_objects(out, common, run):
         "-DCONFIG_SAE",
     ]
     sup_sources = [hostap_root / (n + ".c") for n in sup_mod.FILES] + [
+        pure / "hashes.c",
         pure / "supplicant.c",
         pure / "supplicant_os.c",
     ]
@@ -242,7 +244,7 @@ def main():
         os.environ["VIOLET_WAFFLE_BEAM"] = "1"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
                f"-DWAFFLE_SHIFT={shift:#x}ul", f"-DWAFFLE_PANEL_PA={panel:#x}ul", "-I", HERE,
-               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS", "-DWAFFLE_BEAM"]),
+               *([] if a.qemu else ["-DWAFFLE_TOUCH", "-DWAFFLE_POWER", "-DWAFFLE_UFS", "-DWAFFLE_ADSP", "-DWAFFLE_BEAM"]),
                *(["-DWAFFLE_WLAN", "-DWAFFLE_BT"] if wlan_ok else []),
                *(["-DWAFFLE_USB"] if a.usb else [])]
 
@@ -253,7 +255,7 @@ def main():
     cflags = [*common, *incs, *defines, "-I", out, "-I", pinc, "-std=gnu11"]
     shims = []
     for s in (REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c", REPO / "platform/sel4/board/watchdog.c",
-              REPO / "targets/qemu/fixture.c", loader / "strings.c", *([] if a.qemu else [HERE / "poweroff.c"])):
+              REPO / "targets/qemu/fixture.c", loader / "strings.c", *([] if a.qemu else [HERE / "poweroff.c", HERE / "adsp_smc.c"])):
         shims.append(out / f"component-{s.name}.o")
         run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",

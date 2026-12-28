@@ -12,6 +12,9 @@
 use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 #[cfg(not(test))]
 use crate::protocol::*;
+#[cfg(not(test))]
+#[path = "adsp.rs"]
+pub mod adsp;
 
 /// SPMI PMIC Arbiter v7 helpers (from YAAP `drivers/spmi/spmi-pmic-arb.c`).
 pub mod spmi_v7 {
@@ -548,13 +551,16 @@ static OPPS: [Opp; 4] = [
 
 #[cfg(not(test))]
 pub fn battery_percent() -> i32 {
-    -1
+    adsp::battery_percent()
 }
 
 #[cfg(not(test))]
 pub fn read() -> Message {
     hw::bump_hb();
-    Message::error(OFFLINE)
+    adsp::battery_reading_full().map_or_else(
+        || Message::error(OFFLINE),
+        |(soc, mv, ma)| Message::result(soc).with_arg(mv).with_battery_current(Some(ma)),
+    )
 }
 
 #[cfg(not(test))]
@@ -651,6 +657,7 @@ impl Hardware {
         let _ = hw::read_tsens_max();
         let _ = hw::read_keys();
         hw::diag_wr(31, battery_percent() as u32);
+        adsp::init();
         let domains = hw::probe_epss();
         hw::diag_wr(30, 2);
 
@@ -743,11 +750,12 @@ impl Board for Hardware {
         }
     }
 
-    fn charge(&mut self, _battery_mc: Option<i32>, _now: u64) -> [u32; 2] {
+    fn charge(&mut self, _battery_mc: Option<i32>, now: u64) -> [u32; 2] {
+        adsp::poll(now);
         if let Some(ep) = hw::read_rtc_epoch() {
             hw::diag_wr(10, ep);
         }
-        [0, 0]
+        adsp::charge_words()
     }
 
     fn load_percent(&mut self) -> Option<u32> {

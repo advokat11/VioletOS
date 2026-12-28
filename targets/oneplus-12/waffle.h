@@ -8,7 +8,7 @@
 // Low-4GiB DMA window reserved for PCIe/WCN7850 SMMU (0xb0000000..0xb2000000),
 // UFS CB=0 (0xb2000000..0xb2200000), and M4 FW staging (0xb2200000..0xb2a00000).
 #define WAFFLE_DMA_PA 0xb0000000u
-#define WAFFLE_DMA_BYTES 0x02a00000u
+#define WAFFLE_DMA_BYTES 0x02b00000u
 // Expanded 2.0 GiB Open Runtime app pool in high RAM (0x8c0000000..0xbfe5befff free).
 #define WAFFLE_POOL_BASE 0x900000000ull
 static inline seL4_Word board_pa(seL4_Word pa) {
@@ -38,6 +38,11 @@ static inline seL4_Word board_pa(seL4_Word pa) {
 #ifdef WAFFLE_POWER
     if((pa>=0x0c228000 && pa<0x0c22b000) || (pa>=0x0c400000 && pa<0x0c900000) ||
        (pa>=0x17d91000 && pa<0x17d95000)) return pa; // TSENS v2, SPMI v7, EPSS
+#endif
+#ifdef WAFFLE_ADSP
+    if(pa==0x00406000 || pa==0x0c300000 ||
+       (pa>=0x81d00000 && pa<0x81f00000) ||
+       (pa>=0x9de80000 && pa<0xa3180000)) return pa; // IPCC, AOSS QMP, SMEM, ADSP DTB + ADSP
 #endif
     if(pa>=WAFFLE_DMA_PA && pa<WAFFLE_DMA_PA+WAFFLE_DMA_BYTES) return pa;
     if(pa>=WAFFLE_PANEL && pa<WAFFLE_PANEL+WAFFLE_PANEL_BYTES) return WAFFLE_PANEL_PA+(pa-WAFFLE_PANEL);
