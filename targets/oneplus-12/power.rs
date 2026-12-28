@@ -15,6 +15,9 @@ use crate::protocol::*;
 #[cfg(not(test))]
 #[path = "adsp.rs"]
 pub mod adsp;
+#[cfg(all(not(test), daily_audio))]
+#[path = "tfa9874.rs"]
+pub mod tfa9874;
 
 /// SPMI PMIC Arbiter v7 helpers (from YAAP `drivers/spmi/spmi-pmic-arb.c`).
 pub mod spmi_v7 {
@@ -433,6 +436,11 @@ mod hw {
         let (pwr, down) = keys::decode_pon(pon_sts);
         let up = vol_up_entry.is_some() && keys::decode_vol_up(up_sts);
         diag_wr(9, pon_sub as u32 | ((pon_sts as u32) << 8) | ((up_sts as u32) << 16));
+        #[cfg(daily_audio)]
+        unsafe {
+            ((0x0905_4000usize + 20 * 4) as *mut u32)
+                .write_volatile(u32::from(up) | (u32::from(down) << 1) | 4);
+        }
         (pwr, down, up)
     }
 
@@ -563,10 +571,20 @@ pub fn read() -> Message {
     )
 }
 
+#[cfg(all(not(test), daily_audio))]
+#[inline]
+fn publish_audio_keys(up: bool, down: bool) {
+    // Shared AUDIO_CTRL[20] (0x0905_4050): bit 2 = valid, bit 0 = VolUp, bit 1 = VolDown.
+    let v = 4u32 | u32::from(up) | (u32::from(down) << 1);
+    unsafe { ((0x0905_4000usize + 20 * 4) as *mut u32).write_volatile(v) };
+}
+
 #[cfg(not(test))]
 pub fn key() -> Message {
     hw::bump_hb();
     let (pwr, down, up) = hw::read_keys();
+    #[cfg(daily_audio)]
+    publish_audio_keys(up, down);
     let bits = u32::from(pwr) | (u32::from(down) << 1) | (u32::from(up) << 2);
     Message::result(u32::from(pwr)).with_arg(bits)
 }
@@ -726,6 +744,15 @@ impl Hardware {
 
     pub fn adsp_tick(&mut self, now_ms: u64) {
         adsp::poll(now_ms);
+        #[cfg(daily_audio)]
+        {
+            static mut LAST_KEY_MS: u64 = 0;
+            if now_ms.wrapping_sub(unsafe { LAST_KEY_MS }) >= 20 {
+                unsafe { LAST_KEY_MS = now_ms };
+                let (_, down, up) = hw::read_keys();
+                publish_audio_keys(up, down);
+            }
+        }
     }
 
     pub fn adsp_wake_ms(&self) -> Option<u64> {
@@ -803,6 +830,15 @@ impl Board for Hardware {
 
     fn accel_sample(&mut self) -> Option<crate::process::policy::AccelSample> {
         adsp::accel_sample()
+    }
+}
+
+#[cfg(all(not(test), daily_audio))]
+pub fn speakers(enable: bool) -> Message {
+    if tfa9874::set_speakers(enable) {
+        Message::result(1)
+    } else {
+        Message::error(OFFLINE)
     }
 }
 

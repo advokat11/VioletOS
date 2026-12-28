@@ -26,6 +26,7 @@ const SMMU_GR0_VA: usize = 0x0c10_1000; // PA 0x1500_0000 (4 KiB RW: IDR, CR, SM
 const SMMU_GR1_VA: usize = 0x0c10_2000; // PA 0x1500_1000 (4 KiB RW: CBAR, CBA2R)
 const SMMU_CB0_VA: usize = 0x0c10_3000; // PA 0x1508_0000 (4 KiB RW: CB=0)
 const SMMU_CB41_VA: usize = 0x0c10_8000; // PA 0x150a_9000 (4 KiB RW: CB=41, FastRPC sensorspd)
+const SMMU_CB42_VA: usize = 0x0c10_9000; // PA 0x150a_a000 (4 KiB RW: CB=42, audio-ion)
 const DIAG_VA: usize = 0x0c10_4000; // shared RW to STORAGE, RO to USB_DIAG @ 0x4912_6000
 const DMA_VA: usize = 0x0c20_0000; // PA 0xb200_0000 (2 MiB RW, cacheable + dc civac)
 const DMA_PA: u32 = 0xb200_0000;
@@ -1489,6 +1490,16 @@ mod hw {
     const FASTRPC_SMR_VAL_A: u32 = 0x8080_1004; // SID 0x1004, mask 0x80
     const FASTRPC_SMR_VAL_B: u32 = 0x8020_1044; // SID 0x1044, mask 0x20
 
+    const AUDIO_PT_OFF: usize = 0x0002_4000; // L1/L2/L3 (12 KiB) at PA 0xb2a2_4000
+    const AUDIO_PT_PA: u64 = 0xb2a2_4000;
+    const AUDIO_DMA_OFF: usize = 0x0008_0000; // 512 KiB audio DMA pool at PA 0xb2a8_0000
+    const AUDIO_DMA_PA: u64 = 0xb2a8_0000;
+    const AUDIO_DMA_BYTES: usize = 0x0008_0000;
+    const AUDIO_IOVA_BASE: u64 = 0x1000_0000;
+    const AUDIO_CB: usize = 42;
+    const AUDIO_SMR_VAL_A: u32 = 0x8080_1001; // SID 0x1001, mask 0x80
+    const AUDIO_SMR_VAL_B: u32 = 0x8000_1061; // SID 0x1061, mask 0x00
+
     const DTB_META_OFF: usize = 0x0000_0000;
     const DTB_META_PA: u64 = 0xb2a0_0000;
     const ADSP_META_OFF: usize = 0x0001_0000;
@@ -1907,6 +1918,136 @@ mod hw {
         adiag(163, rd(SMMU_GR0_VA + 0x800 + 4 * slot_b));
     }
 
+    fn setup_audio_smmu_cb42(zero_dma: bool) {
+        let old_sctlr = rd(SMMU_CB42_VA + 0x000);
+        let old_cbar = rd(SMMU_GR1_VA + 4 * AUDIO_CB);
+        adiag(175, old_sctlr);
+        adiag(176, old_cbar);
+        let idr0 = rd(SMMU_GR0_VA + 0x020);
+        let nsmr = (idr0 & 0xff).min(128) as usize;
+        if nsmr < 6 {
+            adiag(171, 0x4201);
+            return;
+        }
+        let mut slot_a: Option<usize> = None;
+        let mut slot_b: Option<usize> = None;
+        for i in 0..nsmr {
+            let smr = rd(SMMU_GR0_VA + 0x800 + 4 * i);
+            if smr == AUDIO_SMR_VAL_A {
+                slot_a = Some(i);
+            } else if smr == AUDIO_SMR_VAL_B {
+                slot_b = Some(i);
+            } else if smr & (1 << 31) != 0 {
+                let s2cr = rd(SMMU_GR0_VA + 0xc00 + 4 * i);
+                if ((s2cr >> 16) & 3) == 0 && (s2cr & 0xff) == AUDIO_CB as u32 {
+                    adiag(171, 0x4204);
+                    adiag(172, i as u32);
+                    adiag(173, smr);
+                    return;
+                }
+                let mask = (smr >> 16) & 0x7fff;
+                let id = smr & 0x7fff;
+                if ((id ^ 0x1001) & !mask & 0x7fff) == 0 || ((id ^ 0x1061) & !mask & 0x7fff) == 0 {
+                    adiag(171, 0x4203);
+                    adiag(172, i as u32);
+                    adiag(173, smr);
+                    return;
+                }
+            }
+        }
+        if zero_dma && (old_sctlr & 1) != 0 && slot_a.is_none() && slot_b.is_none() {
+            adiag(171, 0x4205);
+            return;
+        }
+        if slot_a.is_none() || slot_b.is_none() {
+            for i in (1..nsmr).rev() {
+                if i == PCIE_RESERVED_SMR_SLOT || slot_a == Some(i) || slot_b == Some(i) {
+                    continue;
+                }
+                if rd(SMMU_GR0_VA + 0x800 + 4 * i) & (1 << 31) == 0 {
+                    if slot_a.is_none() {
+                        slot_a = Some(i);
+                    } else if slot_b.is_none() {
+                        slot_b = Some(i);
+                    }
+                    if slot_a.is_some() && slot_b.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let (Some(slot_a), Some(slot_b)) = (slot_a, slot_b) else {
+            adiag(171, 0x4202);
+            adiag(172, nsmr as u32);
+            return;
+        };
+
+        // 3-level Stage-1 tables mapping IOVA 0x1000_0000..0x1008_0000 -> PA 0xb2a8_0000..0xb2b0_0000.
+        let l1_idx = ((AUDIO_IOVA_BASE >> 30) & 3) as usize;
+        let l2_idx = ((AUDIO_IOVA_BASE >> 21) & 511) as usize;
+        let pages = AUDIO_DMA_BYTES / 4096;
+        let l1_va = PAS_META_VA + AUDIO_PT_OFF;
+        let l2_va = l1_va + 4096;
+        let l3_va = l2_va + 4096;
+        civac(l1_va, 12288);
+        if zero_dma {
+            civac(PAS_META_VA + AUDIO_DMA_OFF, AUDIO_DMA_BYTES);
+        }
+        zero_uncached(l1_va, 12288);
+        unsafe {
+            let l1 = l1_va as *mut u64;
+            let l2 = l2_va as *mut u64;
+            let l3 = l3_va as *mut u64;
+            write_volatile(l1.add(l1_idx), (AUDIO_PT_PA + 4096) | 3);
+            write_volatile(l2.add(l2_idx), (AUDIO_PT_PA + 8192) | 3);
+            for p in 0..pages {
+                let pa = AUDIO_DMA_PA + (p as u64) * 4096;
+                write_volatile(l3.add(p), pa | (3u64 << 53) | 0x743);
+            }
+        }
+        if zero_dma {
+            zero_uncached(PAS_META_VA + AUDIO_DMA_OFF, AUDIO_DMA_BYTES);
+        }
+        dsb();
+
+        wr(SMMU_CB42_VA + 0x000, 0);
+        dsb();
+        wr(SMMU_GR1_VA + 0x800 + 4 * AUDIO_CB, 1); // CBA2R[42]: VA64
+        wr(SMMU_GR1_VA + 4 * AUDIO_CB, 0x1f000 | (AUDIO_CB as u32)); // CBAR[42]: S1 with S2 bypass, unique VMID
+        wr(SMMU_CB42_VA + 0x010, (7 << 15) | 2); // TCR2
+        wr(SMMU_CB42_VA + 0x030, (1 << 23) | (3 << 12) | 32); // TCR: T0SZ=32, SH0=IS, EPD1=1
+        let ttbr0 = ((0x100u64 + AUDIO_CB as u64) << 48) | AUDIO_PT_PA;
+        wr(SMMU_CB42_VA + 0x020, ttbr0 as u32);
+        wr(SMMU_CB42_VA + 0x024, (ttbr0 >> 32) as u32);
+        wr(SMMU_CB42_VA + 0x028, 0);
+        wr(SMMU_CB42_VA + 0x02c, 0);
+        wr(SMMU_CB42_VA + 0x038, 0x44); // MAIR0: Normal Non-Cacheable
+        wr(SMMU_CB42_VA + 0x03c, 0);
+        wr(SMMU_CB42_VA + 0x058, 0xffff_ffff); // Clear FSR
+        wr(SMMU_CB42_VA + 0x618, 0); // TLBIALL
+        wr(SMMU_CB42_VA + 0x7f0, 0); // TLBSYNC
+        let t0 = counter();
+        let timeout = freq() / 10;
+        while rd(SMMU_CB42_VA + 0x7f4) & 1 != 0 {
+            if counter().wrapping_sub(t0) > timeout {
+                break;
+            }
+        }
+        dsb();
+        wr(SMMU_CB42_VA + 0x000, (1 << 12) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 1) | 1);
+        dsb();
+        wr(SMMU_GR0_VA + 0xc00 + 4 * slot_a, AUDIO_CB as u32);
+        wr(SMMU_GR0_VA + 0x800 + 4 * slot_a, AUDIO_SMR_VAL_A);
+        wr(SMMU_GR0_VA + 0xc00 + 4 * slot_b, AUDIO_CB as u32);
+        wr(SMMU_GR0_VA + 0x800 + 4 * slot_b, AUDIO_SMR_VAL_B);
+        dsb();
+        adiag(170, (slot_a as u32) | ((slot_b as u32) << 16));
+        adiag(171, 1);
+        adiag(172, rd(SMMU_CB42_VA + 0x000));
+        adiag(173, rd(SMMU_GR0_VA + 0x800 + 4 * slot_a));
+        adiag(174, rd(SMMU_GR0_VA + 0x800 + 4 * slot_b));
+    }
+
     fn adsp_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
         let t0 = now_ms();
         for i in 0..32 {
@@ -1937,6 +2078,7 @@ mod hw {
                             if let Some((_, rx_sz)) = smem_find_item(poff, psize, 480) {
                                 if rx_sz >= 4096 {
                                     setup_fastrpc_smmu_cb41(false);
+                                    setup_audio_smmu_cb42(false);
                                     if let Ok(smp_off) = smem_publish_smp2p(poff, psize) {
                                         adiag(24, smp_off as u32);
                                     }
@@ -1963,6 +2105,7 @@ mod hw {
         }
 
         // Cold boot: program FastRPC SMMU CB=41 before releasing ADSP.
+        // Audio SMMU CB=42 is deferred until after ADSP finishes cold boot (item 480 appears).
         setup_fastrpc_smmu_cb41(true);
 
         // 1. Check PAS availability.
@@ -2224,6 +2367,13 @@ mod hw {
         adiag(27, now_ms().wrapping_sub(t_wait));
         adiag(28, smp2p);
         adiag(29, rx_len);
+        if rx_len >= 4096 {
+            delay_ms(250);
+            setup_audio_smmu_cb42(true);
+        }
+        adiag(177, rd(SMMU_GR0_VA + 0x048)); // GFSR
+        adiag(178, rd(SMMU_GR0_VA + 0x050)); // GFSYNR0
+        adiag(179, rd(SMMU_CB42_VA + 0x058)); // CB42 FSR
         adiag(30, now_ms().wrapping_sub(t0));
         adiag(1, 10); // ADSP UP!
     }
@@ -2421,5 +2571,33 @@ mod tests {
         assert!(!parsed.phdrs[3].is_loadable_non_hash());
         // Region too small fails cleanly.
         assert!(elf32_mdt::parse(&mdt, 0x1000).is_err());
+    }
+
+    #[test]
+    fn audio_cb42_iova_and_smr_math() {
+        let iova: u64 = 0x1000_0000;
+        let l1_idx = (iova >> 30) & 3;
+        let l2_idx = (iova >> 21) & 511;
+        let l3_idx = (iova >> 12) & 511;
+        assert_eq!((l1_idx, l2_idx, l3_idx), (0, 128, 0));
+        let pages = 0x0008_0000 / 4096;
+        assert_eq!(pages, 128);
+        assert!(l3_idx + pages <= 512);
+        // Verify CB=41 (0x1004/0x1044) and CB=42 (0x1001/0x1061) SMRs do not collide.
+        let collides = |smr: u32, sid: u32| -> bool {
+            let mask = (smr >> 16) & 0x7fff;
+            let id = smr & 0x7fff;
+            ((id ^ sid) & !mask & 0x7fff) == 0
+        };
+        assert!(collides(0x8080_1001, 0x1001));
+        assert!(collides(0x8000_1061, 0x1061));
+        assert!(!collides(0x8080_1001, 0x1004));
+        assert!(!collides(0x8080_1001, 0x1044));
+        assert!(!collides(0x8000_1061, 0x1004));
+        assert!(!collides(0x8000_1061, 0x1044));
+        assert!(!collides(0x8080_1004, 0x1001));
+        assert!(!collides(0x8020_1044, 0x1001));
+        assert!(!collides(0x8080_1004, 0x1061));
+        assert!(!collides(0x8020_1044, 0x1061));
     }
 }

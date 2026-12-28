@@ -9,7 +9,7 @@ mod usb;
 use usb::PAGE;
 
 /// Address, length, whether the computer may write (system/supervisor/supervisor.c maps them).
-pub const WINDOWS: [(u32, u32, bool); 15] = [
+pub const WINDOWS: [(u32, u32, bool); 16] = [
     (0x4910_0000, 0x1_1000, true),   // installs (tools/emulator_push.py)
     (0x4912_0000, 0x2000, true),     // touches for Display
     (0x4912_2000, 0x1000, false),    // what Display took
@@ -24,6 +24,7 @@ pub const WINDOWS: [(u32, u32, bool); 15] = [
     (0x4912_f000, 0x1000, false),    // M3 Gunyah/UFS/SMMU read-only probe
     (0x4913_0000, 0x1_0000, false),  // its log and long answers
     (0x4914_0000, 0x1_0000, true),   // the commands
+    (0x4919_0000, 0x1000, false),    // M8B-2 Audio control/GPR/TFA9874 diagnostics (WAFFLE_AUDIO)
     (0x7945_0000, 720 * 1600 * 4, false), // the screen
 ];
 pub fn allowed(addr: u32, len: usize, write: bool) -> bool {

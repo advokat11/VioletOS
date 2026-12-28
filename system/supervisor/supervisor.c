@@ -1198,12 +1198,25 @@ static struct device_page devices[] = {
     // clock, chip select, interrupt (targets/oneplus-12/touch.rs).
     {TOUCH, 0x0f130000, 0x09010000, 0},   {TOUCH, 0x0f131000, 0x09011000, 0},
     {TOUCH, 0x0f132000, 0x09012000, 0},   {TOUCH, 0x0f133000, 0x09013000, 0},
+#ifdef WAFFLE_AUDIO
+    // OnePlus 12: TLMM gpio78/79 (i2chub0_se7 / i2c@99c000 SDA/SCL for TFA9874 0x34/0x35).
+    {POWER, 0x0f14e000, 0x09064000, 0}, {POWER, 0x0f14f000, 0x09065000, 0},
+#endif
 #ifdef WAFFLE_WLAN
     // OnePlus 12: WCN7850 TLMM pins 94..96 (PERST, CLKREQ, WAKE).
     {RADIO, 0x0f15e000, 0x0c00d000, 0}, {RADIO, 0x0f15f000, 0x0c00e000, 0},
     {RADIO, 0x0f160000, 0x0c00f000, 0},
 #endif
+#ifdef WAFFLE_AUDIO
+    // OnePlus 12: TLMM gpio121..124 (SECONDARY_MI2S / i2s1_sck/data0/ws/data1).
+    {POWER, 0x0f179000, 0x09066000, 0}, {POWER, 0x0f17a000, 0x09067000, 0},
+    {POWER, 0x0f17b000, 0x09068000, 0}, {POWER, 0x0f17c000, 0x09069000, 0},
+#endif
     {TOUCH, 0x0f1a2000, 0x09014000, 0},
+#ifdef WAFFLE_AUDIO
+    // OnePlus 12: TLMM gpio173/178 (TFA9874 0x34/0x35 active-high resets).
+    {POWER, 0x0f1ad000, 0x0906a000, 0}, {POWER, 0x0f1b2000, 0x0906b000, 0},
+#endif
 #endif
 #ifdef WAFFLE_UFS
     // OnePlus 12: apps-smmu GR0/GR1/CB0 for UFS SID 0x60 (between TLMM and EPSS).
@@ -1216,6 +1229,10 @@ static struct device_page devices[] = {
 #ifdef WAFFLE_ADSP
     // OnePlus 12: apps-smmu CB=41 (ADSP FastRPC sensorspd SIDs 0x1004/0x1044).
     {STORAGE, 0x150a9000, 0x0c108000, 0},
+#endif
+#ifdef WAFFLE_AUDIO
+    // OnePlus 12: apps-smmu CB=42 (audio-ion SIDs 0x1001/0x1061).
+    {STORAGE, 0x150aa000, 0x0c109000, 0},
 #endif
     {RADIO, 0x17a20000, 0x0c013000, 0},
 #endif
@@ -2758,6 +2775,9 @@ static void wire(void) {
 #endif
 #ifdef WAFFLE_ADSP
   waffle_adsp_init();
+#endif
+#ifdef WAFFLE_AUDIO
+  waffle_audio_init();
 #endif
 #ifdef WAFFLE_WLAN
   waffle_wlan_init();

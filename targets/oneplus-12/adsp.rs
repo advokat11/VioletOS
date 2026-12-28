@@ -15,6 +15,10 @@ const IPCC_VA: usize = 0x0905_1000;
 #[cfg(not(test))]
 const ADSP_CB41_VA: usize = 0x0905_3000;
 #[cfg(not(test))]
+const AUDIO_CTRL_VA: usize = 0x0905_4000;
+#[cfg(not(test))]
+const AUDIO_CB42_VA: usize = 0x0905_5000;
+#[cfg(not(test))]
 const FASTRPC_VA_BASE: usize = 0x09a4_0000; // PA 0xb2a4_0000..0xb2a8_0000 (256 KiB uncached RW)
 #[cfg(not(test))]
 const FASTRPC_IOVA_BASE: u64 = 0x0000_0004_8000_0000; // cb11 = 4 << 32 | IOVA 0x8000_0000
@@ -254,9 +258,11 @@ pub mod glink {
     pub const CH_PMIC_RTR: u16 = 1;
     pub const CH_IPCRTR: u16 = 2;
     pub const CH_FASTRPC: u16 = 3;
+    pub const CH_ADSP_APPS: u16 = 4;
     pub const NAME_PMIC_RTR: &[u8] = b"PMIC_RTR_ADSP_APPS";
     pub const NAME_IPCRTR: &[u8] = b"IPCRTR";
     pub const NAME_FASTRPC: &[u8] = b"fastrpcglink-apps-dsp";
+    pub const NAME_ADSP_APPS: &[u8] = b"adsp_apps";
 
     pub const MAX_RX_PKT: usize = 4096;
     const FIFO_FULL_RESERVE: usize = 8;
@@ -285,7 +291,7 @@ pub mod glink {
         pub remote_open: bool,
         pub intents_sent: bool,
         pub intent_req_inflight: bool,
-        pub rintents: [RemoteIntent; 16],
+        pub rintents: [RemoteIntent; 32],
         pub rx_buf: [u8; MAX_RX_PKT],
         pub rx_len: usize,
         pub rx_expected_left: usize,
@@ -302,7 +308,7 @@ pub mod glink {
                 remote_open: false,
                 intents_sent: false,
                 intent_req_inflight: false,
-                rintents: [RemoteIntent { id: 0, size: 0, in_use: false, valid: false }; 16],
+                rintents: [RemoteIntent { id: 0, size: 0, in_use: false, valid: false }; 32],
                 rx_buf: [0u8; MAX_RX_PKT],
                 rx_len: 0,
                 rx_expected_left: 0,
@@ -336,6 +342,20 @@ pub mod glink {
                     slot.valid = true;
                     self.intent_req_inflight = false;
                     return;
+                }
+            }
+            let mut victim: Option<usize> = None;
+            let mut victim_size = u32::MAX;
+            for (i, slot) in self.rintents.iter().enumerate() {
+                if slot.valid && !slot.in_use && slot.size < victim_size {
+                    victim = Some(i);
+                    victim_size = slot.size;
+                }
+            }
+            if let Some(i) = victim {
+                if size > victim_size {
+                    self.rintents[i] = RemoteIntent { id, size, in_use: false, valid: true };
+                    self.intent_req_inflight = false;
                 }
             }
         }
@@ -381,6 +401,26 @@ pub mod glink {
             n
         }
 
+        pub fn max_free_intent_size(&self) -> u32 {
+            let mut best = 0u32;
+            for slot in self.rintents.iter() {
+                if slot.valid && !slot.in_use && slot.size > best {
+                    best = slot.size;
+                }
+            }
+            best
+        }
+
+        pub fn valid_intent_count(&self) -> u32 {
+            let mut n = 0u32;
+            for slot in self.rintents.iter() {
+                if slot.valid {
+                    n += 1;
+                }
+            }
+            n
+        }
+
         pub fn is_open(&self) -> bool {
             self.local_acked && self.remote_open
         }
@@ -413,6 +453,7 @@ pub mod glink {
         pub pmic: ChannelState,
         pub ipcrtr: ChannelState,
         pub fastrpc: ChannelState,
+        pub audio: ChannelState,
         next_local_iid: u32,
         rx_tmp: [u8; MAX_RX_PKT + 16],
         rx_pkt_buf: [u8; MAX_RX_PKT],
@@ -436,7 +477,8 @@ pub mod glink {
                 pmic: ChannelState::new(CH_PMIC_RTR),
                 ipcrtr: ChannelState::new(CH_IPCRTR),
                 fastrpc: ChannelState::new(CH_FASTRPC),
-                next_local_iid: 300,
+                audio: ChannelState::new(CH_ADSP_APPS),
+                next_local_iid: 1000,
                 rx_tmp: [0u8; MAX_RX_PKT + 16],
                 rx_pkt_buf: [0u8; MAX_RX_PKT],
                 tx_body: [0u8; 8 + MAX_RX_PKT],
@@ -465,7 +507,8 @@ pub mod glink {
                 pmic: ChannelState::new(CH_PMIC_RTR),
                 ipcrtr: ChannelState::new(CH_IPCRTR),
                 fastrpc: ChannelState::new(CH_FASTRPC),
-                next_local_iid: 300,
+                audio: ChannelState::new(CH_ADSP_APPS),
+                next_local_iid: 1000,
                 rx_tmp: [0u8; MAX_RX_PKT + 16],
                 rx_pkt_buf: [0u8; MAX_RX_PKT],
                 tx_body: [0u8; 8 + MAX_RX_PKT],
@@ -477,6 +520,7 @@ pub mod glink {
                 CH_PMIC_RTR => Some(&mut self.pmic),
                 CH_IPCRTR => Some(&mut self.ipcrtr),
                 CH_FASTRPC => Some(&mut self.fastrpc),
+                CH_ADSP_APPS => Some(&mut self.audio),
                 _ => None,
             }
         }
@@ -488,6 +532,8 @@ pub mod glink {
                 Some((CH_IPCRTR, &mut self.ipcrtr))
             } else if self.fastrpc.remote_open && rcid == self.fastrpc.rcid {
                 Some((CH_FASTRPC, &mut self.fastrpc))
+            } else if self.audio.remote_open && rcid == self.audio.rcid {
+                Some((CH_ADSP_APPS, &mut self.audio))
             } else {
                 None
             }
@@ -516,6 +562,7 @@ pub mod glink {
                 (&mut self.pmic, CH_PMIC_RTR),
                 (&mut self.ipcrtr, CH_IPCRTR),
                 (&mut self.fastrpc, CH_FASTRPC),
+                (&mut self.audio, CH_ADSP_APPS),
             ] {
                 ch.lcid = lcid;
                 ch.rcid = 0;
@@ -675,7 +722,8 @@ pub mod glink {
                     Some(id) => id,
                     None => {
                         if !ch.intent_req_inflight {
-                            let _ = self.request_remote_intent(io, lcid, payload.len().max(256) as u32);
+                            let min_req = if lcid == CH_ADSP_APPS { 512 } else { 256 };
+                            let _ = self.request_remote_intent(io, lcid, payload.len().max(min_req) as u32);
                         }
                         return false;
                     }
@@ -717,6 +765,7 @@ pub mod glink {
                 CH_PMIC_RTR => 1u32,
                 CH_IPCRTR => 101u32,
                 CH_FASTRPC => 201u32,
+                CH_ADSP_APPS => 401u32,
                 _ => return,
             };
             let mut sent = true;
@@ -821,6 +870,10 @@ pub mod glink {
                             self.fastrpc.rcid = p1;
                             self.fastrpc.remote_open = true;
                             let _ = self.tx_frame(io, CMD_OPEN_ACK, p1, 0, &[]);
+                        } else if trimmed == NAME_ADSP_APPS {
+                            self.audio.rcid = p1;
+                            self.audio.remote_open = true;
+                            let _ = self.tx_frame(io, CMD_OPEN_ACK, p1, 0, &[]);
                         }
                     }
                     CMD_OPEN_ACK => {
@@ -836,6 +889,8 @@ pub mod glink {
                             Some(&mut self.ipcrtr)
                         } else if self.fastrpc.remote_open && p1 == self.fastrpc.rcid {
                             Some(&mut self.fastrpc)
+                        } else if self.audio.remote_open && p1 == self.audio.rcid {
+                            Some(&mut self.audio)
                         } else {
                             None
                         };
@@ -886,6 +941,8 @@ pub mod glink {
                             Some((CH_IPCRTR, &mut self.ipcrtr))
                         } else if self.fastrpc.remote_open && p1 == self.fastrpc.rcid {
                             Some((CH_FASTRPC, &mut self.fastrpc))
+                        } else if self.audio.remote_open && p1 == self.audio.rcid {
+                            Some((CH_ADSP_APPS, &mut self.audio))
                         } else {
                             None
                         };
@@ -907,7 +964,8 @@ pub mod glink {
                             let src = match lcid {
                                 CH_PMIC_RTR => &self.pmic.rx_buf,
                                 CH_IPCRTR => &self.ipcrtr.rx_buf,
-                                _ => &self.fastrpc.rx_buf,
+                                CH_FASTRPC => &self.fastrpc.rx_buf,
+                                _ => &self.audio.rx_buf,
                             };
                             self.rx_pkt_buf[..dlen].copy_from_slice(&src[..dlen]);
                             if let Some(ch) = self.ch_by_lcid_mut(lcid) {
@@ -915,7 +973,8 @@ pub mod glink {
                             }
                             let is_pre_intent = (1..=4).contains(&liid)
                                 || (101..=106).contains(&liid)
-                                || (201..=204).contains(&liid);
+                                || (201..=204).contains(&liid)
+                                || (401..=404).contains(&liid);
                             let orig_size = if (105..=106).contains(&liid) { MAX_RX_PKT as u32 } else { 2048u32 };
                             if is_pre_intent && self.reuse_ok {
                                 let _ = self.tx_frame(io, CMD_RX_DONE_REUSE, lcid, liid, &[]);
@@ -950,6 +1009,9 @@ pub mod glink {
                 if !self.fastrpc.local_open {
                     self.open_channel(io, CH_FASTRPC, NAME_FASTRPC);
                 }
+                if !self.audio.local_open {
+                    self.open_channel(io, CH_ADSP_APPS, NAME_ADSP_APPS);
+                }
                 if self.pmic.local_acked && !self.pmic.intents_sent {
                     self.send_rx_intents_if_needed(io, CH_PMIC_RTR);
                 }
@@ -958,6 +1020,9 @@ pub mod glink {
                 }
                 if self.fastrpc.local_acked && !self.fastrpc.intents_sent {
                     self.send_rx_intents_if_needed(io, CH_FASTRPC);
+                }
+                if self.audio.local_acked && !self.audio.intents_sent {
+                    self.send_rx_intents_if_needed(io, CH_ADSP_APPS);
                 }
             }
         }
@@ -1603,6 +1668,25 @@ mod rt {
         unsafe { ((POWER_DIAG_VA + w * 4) as *mut u32).write_volatile(v) }
     }
 
+    #[cfg(daily_audio)]
+    #[inline]
+    fn actrl_rd(w: usize) -> u32 {
+        unsafe { ((AUDIO_CTRL_VA + w * 4) as *const u32).read_volatile() }
+    }
+
+    #[cfg(daily_audio)]
+    #[inline]
+    fn actrl_wr(w: usize, v: u32) {
+        unsafe { ((AUDIO_CTRL_VA + w * 4) as *mut u32).write_volatile(v) }
+    }
+
+    #[cfg(daily_audio)]
+    static mut GPR_TX_BUF: [u8; 512] = [0u8; 512];
+    #[cfg(daily_audio)]
+    static mut GPR_RX_Q: [[u8; 128]; 8] = [[0u8; 128]; 8];
+    #[cfg(daily_audio)]
+    static mut GPR_RX_QLEN: [usize; 8] = [0usize; 8];
+
     const POLL_PROPS: &[(u32, u32)] = &[
         (battmgr::BC_BATTERY_STATUS_GET, battmgr::BATT_CAPACITY),
         (battmgr::BC_BATTERY_STATUS_GET, battmgr::BATT_VOLT_NOW),
@@ -1701,6 +1785,30 @@ mod rt {
         qmi_ind_word: u32,
         accel_suid: SscSuid,
         accel_binding: SscAccelBinding,
+        // AudioReach GPR state (M8B-2)
+        aud_stage: u32,
+        aud_fail_stage: u32,
+        aud_inflight_tok: u32,
+        aud_inflight_op: u32,
+        aud_inflight_ms: u64,
+        aud_spf_ready: bool,
+        aud_last_spf_ms: u64,
+        aud_last_cmd_op: u32,
+        aud_last_rsp_op: u32,
+        aud_last_rsp_st: u32,
+        aud_tok_seq: u32,
+        aud_pcm_handle: u32,
+        aud_i2s_bits: u32,
+        aud_i2s_retried: bool,
+        aud_pcm_sent: u32,
+        aud_pcm_done: u32,
+        aud_write_err: u32,
+        aud_last_wr_st: u32,
+        aud_wr_deadline_ms: u64,
+        aud_last_ireq_ms: u64,
+        aud_last_tx_len: u32,
+        aud_tfa_probed: bool,
+        aud_ctrl_cleared: bool,
     }
 
     static mut STATE: State = State {
@@ -1796,6 +1904,29 @@ mod rt {
             accepted: 0,
             refused: 0,
         },
+        aud_stage: 0,
+        aud_fail_stage: 0,
+        aud_inflight_tok: 0,
+        aud_inflight_op: 0,
+        aud_inflight_ms: 0,
+        aud_spf_ready: false,
+        aud_last_spf_ms: 0,
+        aud_last_cmd_op: 0,
+        aud_last_rsp_op: 0,
+        aud_last_rsp_st: 0,
+        aud_tok_seq: 1,
+        aud_pcm_handle: 0,
+        aud_i2s_bits: 32,
+        aud_i2s_retried: false,
+        aud_pcm_sent: 0,
+        aud_pcm_done: 0,
+        aud_write_err: 0,
+        aud_last_wr_st: 0,
+        aud_wr_deadline_ms: 0,
+        aud_last_ireq_ms: 0,
+        aud_last_tx_len: 0,
+        aud_tfa_probed: false,
+        aud_ctrl_cleared: false,
     };
 
     pub fn init() {
@@ -1812,6 +1943,13 @@ mod rt {
         // Wait until STORAGE finishes ADSP PAS boot (ADSP_DIAG[0] == ADS1 && [1] == 10).
         if adiag_rd(0) != ADSP_DIAG_MAGIC || adiag_rd(1) != 10 {
             return;
+        }
+
+        #[cfg(daily_audio)]
+        unsafe {
+            actrl_wr(75, ((AUDIO_CB42_VA + 0x058) as *const u32).read_volatile());
+            actrl_wr(76, ((AUDIO_CB42_VA + 0x060) as *const u32).read_volatile());
+            actrl_wr(77, ((AUDIO_CB42_VA + 0x064) as *const u32).read_volatile());
         }
 
         let mut io = MmioSmem;
@@ -1856,12 +1994,18 @@ mod rt {
         let qrtr_lens = unsafe { &mut *core::ptr::addr_of_mut!(QRTR_RX_LEN) };
         let rpc_ctxs = unsafe { &mut *core::ptr::addr_of_mut!(RPC_RX_CTX) };
         let rpc_rets = unsafe { &mut *core::ptr::addr_of_mut!(RPC_RX_RET) };
+        #[cfg(daily_audio)]
+        let gpr_q = unsafe { &mut *core::ptr::addr_of_mut!(GPR_RX_Q) };
+        #[cfg(daily_audio)]
+        let gpr_qlen = unsafe { &mut *core::ptr::addr_of_mut!(GPR_RX_QLEN) };
 
         for _burst in 0..8 {
             let mut progress = false;
             let mut qrtr_n = 0usize;
             let mut batt_n = 0usize;
             let mut rpc_n = 0usize;
+            #[cfg(daily_audio)]
+            let mut gpr_n = 0usize;
 
             g.poll(&mut io, |lcid, payload| {
                 progress = true;
@@ -1896,8 +2040,105 @@ mod rt {
                         rpc_rets[rpc_n] = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                         rpc_n += 1;
                     }
+                } else if lcid == glink::CH_ADSP_APPS {
+                    #[cfg(daily_audio)]
+                    if gpr_n < gpr_q.len() {
+                        let take = payload.len().min(gpr_q[gpr_n].len());
+                        gpr_q[gpr_n][..take].copy_from_slice(&payload[..take]);
+                        gpr_qlen[gpr_n] = take;
+                        gpr_n += 1;
+                    }
                 }
             });
+
+            #[cfg(daily_audio)]
+            for gi in 0..gpr_n {
+                if let Some(rsp) = gpr::parse_gpr_rx(&gpr_q[gi][..gpr_qlen[gi]]) {
+                    match rsp {
+                        gpr::GprRsp::SpfState { state } => {
+                            st.aud_last_rsp_op = gpr::GPR_RSP_SPF_STATE;
+                            st.aud_last_rsp_st = state;
+                            if state == 1 {
+                                st.aud_spf_ready = true;
+                                if st.aud_stage == 0 {
+                                    st.aud_stage = 1;
+                                }
+                            }
+                        }
+                        gpr::GprRsp::Prm { op, token, status, .. } => {
+                            st.aud_last_rsp_op = op;
+                            st.aud_last_rsp_st = status;
+                            if token == st.aud_inflight_tok {
+                                st.aud_inflight_tok = 0;
+                                if status == 0 {
+                                    if st.aud_stage == 3 {
+                                        crate::power_backend::tfa9874::configure_mi2s_pins(true);
+                                    }
+                                    st.aud_stage = st.aud_stage.saturating_add(1);
+                                } else if st.aud_stage == 2 {
+                                    // DCODEC=2 may be unsupported on MI2S-only boards; proceed to MI2S pins + clock.
+                                    st.aud_stage = 3;
+                                } else {
+                                    st.aud_fail_stage = st.aud_stage;
+                                    actrl_wr(3, 1);
+                                }
+                            }
+                        }
+                        gpr::GprRsp::Basic { token, cmd_op, status } => {
+                            st.aud_last_rsp_op = gpr::GPR_RSP_BASIC;
+                            st.aud_last_rsp_st = status;
+                            if token == st.aud_inflight_tok && cmd_op == st.aud_inflight_op {
+                                st.aud_inflight_tok = 0;
+                                if status == 0 {
+                                    st.aud_stage = st.aud_stage.saturating_add(1);
+                                } else if (st.aud_stage == 9 || st.aud_stage == 10)
+                                    && st.aud_i2s_bits == 32
+                                    && !st.aud_i2s_retried
+                                {
+                                    // Retry once with 24-bit I2S_SINK format (matches PJD110 acdb_cal.acdb).
+                                    st.aud_i2s_bits = 24;
+                                    st.aud_i2s_retried = true;
+                                    st.aud_stage = 9;
+                                } else {
+                                    st.aud_fail_stage = st.aud_stage;
+                                    actrl_wr(3, 1);
+                                }
+                            }
+                        }
+                        gpr::GprRsp::ShmemMap { token, handle } => {
+                            st.aud_last_rsp_op = gpr::GPR_RSP_SHMEM_MAP;
+                            st.aud_last_rsp_st = handle;
+                            if token == st.aud_inflight_tok {
+                                st.aud_inflight_tok = 0;
+                                if handle != 0 {
+                                    st.aud_pcm_handle = handle;
+                                    st.aud_stage = 13;
+                                } else {
+                                    st.aud_fail_stage = st.aud_stage;
+                                    actrl_wr(3, 1);
+                                }
+                            }
+                        }
+                        gpr::GprRsp::WriteDone { status, .. } => {
+                            st.aud_last_wr_st = status;
+                            if status != 0 {
+                                st.aud_write_err = st.aud_write_err.wrapping_add(1);
+                                actrl_wr(3, 1);
+                            } else {
+                                let tail = actrl_rd(2).wrapping_add(1);
+                                actrl_wr(2, tail);
+                                st.aud_pcm_done = st.aud_pcm_done.wrapping_add(1);
+                                if st.aud_pcm_sent != tail {
+                                    st.aud_wr_deadline_ms = now_ms.saturating_add(2000);
+                                }
+                            }
+                        }
+                        gpr::GprRsp::Other(op) => {
+                            st.aud_last_rsp_op = op;
+                        }
+                    }
+                }
+            }
 
             for i in 0..batt_n {
                 match batt_msgs[i] {
@@ -2277,6 +2518,15 @@ mod rt {
             } else {
                 st.rpc_last_ireq_ms = now_ms;
             }
+            #[cfg(daily_audio)]
+            if g.audio.intent_req_inflight {
+                if now_ms.wrapping_sub(st.aud_last_ireq_ms) >= 2000 {
+                    g.audio.intent_req_inflight = false;
+                    st.aud_last_ireq_ms = now_ms;
+                }
+            } else {
+                st.aud_last_ireq_ms = now_ms;
+            }
 
             // Drive FastRPC reverse-RPC bootstrap + listener loop.
             if g.fastrpc.is_open() {
@@ -2556,6 +2806,151 @@ mod rt {
             }
         }
 
+        // Drive AudioReach GPR startup + PCM streaming on CH_ADSP_APPS (M8B-2).
+        #[cfg(daily_audio)]
+        {
+            if !st.aud_ctrl_cleared {
+                for i in 0..128 {
+                    actrl_wr(i, 0);
+                }
+                st.aud_ctrl_cleared = true;
+            }
+            let cb42_ok = adiag_rd(171) == 1;
+            if g.audio.is_open() && cb42_ok && st.aud_fail_stage == 0 {
+                let tx = unsafe { &mut *core::ptr::addr_of_mut!(GPR_TX_BUF) };
+                if st.aud_stage == 0 && !st.aud_spf_ready {
+                    if now_ms.wrapping_sub(st.aud_last_spf_ms) >= 250 {
+                        let tok = st.aud_tok_seq;
+                        let n = gpr::build_get_spf_state(tx, tok);
+                        if g.send_data(&mut io, glink::CH_ADSP_APPS, &tx[..n]) {
+                            st.aud_tok_seq = st.aud_tok_seq.wrapping_add(1).max(1);
+                            st.aud_last_cmd_op = gpr::GPR_OP_GET_SPF_STATE;
+                            st.aud_last_spf_ms = now_ms;
+                        }
+                    }
+                } else if st.aud_stage >= 1 && st.aud_stage <= 12 {
+                    if st.aud_inflight_tok != 0 {
+                        if now_ms.wrapping_sub(st.aud_inflight_ms) >= 2000 {
+                            st.aud_fail_stage = st.aud_stage;
+                            st.aud_inflight_tok = 0;
+                            actrl_wr(3, 1);
+                        }
+                    } else {
+                        let tok = st.aud_tok_seq;
+                        let (n, op) = match st.aud_stage {
+                            1 => (gpr::build_prm_hw_core(tx, tok, gpr::HW_CORE_LPASS, true), gpr::GPR_OP_PRM_REQ),
+                            2 => (gpr::build_prm_hw_core(tx, tok, gpr::HW_CORE_DCODEC, true), gpr::GPR_OP_PRM_REQ),
+                            3 => {
+                                crate::power_backend::tfa9874::configure_mi2s_pins(true);
+                                (gpr::build_prm_mi2s_clk(tx, tok, gpr::CLOCK_ID_SEC_MI2S_IBIT, gpr::SEC_MI2S_IBIT_HZ, true), gpr::GPR_OP_PRM_REQ)
+                            }
+                            4 => (gpr::build_graph_open_i2s_sink(tx, tok), gpr::GPR_OP_GRAPH_OPEN),
+                            5 => (gpr::build_graph_open_mfc(tx, tok), gpr::GPR_OP_GRAPH_OPEN),
+                            6 => (gpr::build_graph_open_stream(tx, tok), gpr::GPR_OP_GRAPH_OPEN),
+                            7 => (gpr::build_graph_link(tx, tok), gpr::GPR_OP_GRAPH_OPEN),
+                            8 => (gpr::build_set_cfg_stream(tx, tok), gpr::GPR_OP_SET_CFG),
+                            9 => (gpr::build_set_cfg_i2s(tx, tok, st.aud_i2s_bits), gpr::GPR_OP_SET_CFG),
+                            10 => (gpr::build_graph_mgmt(tx, tok, gpr::GPR_OP_GRAPH_PREPARE), gpr::GPR_OP_GRAPH_PREPARE),
+                            11 => (gpr::build_graph_mgmt(tx, tok, gpr::GPR_OP_GRAPH_START), gpr::GPR_OP_GRAPH_START),
+                            12 => (gpr::build_shmem_map(tx, tok, gpr::AUDIO_IOVA_BASE, gpr::AUDIO_IOVA_MSW, gpr::AUDIO_RING_BYTES), gpr::GPR_OP_SHMEM_MAP),
+                            _ => (0, 0),
+                        };
+                        st.aud_last_tx_len = n as u32;
+                        if n > 0 && g.send_data(&mut io, glink::CH_ADSP_APPS, &tx[..n]) {
+                            st.aud_tok_seq = st.aud_tok_seq.wrapping_add(1).max(1);
+                            st.aud_inflight_tok = tok;
+                            st.aud_inflight_op = op;
+                            st.aud_last_cmd_op = op;
+                            st.aud_inflight_ms = now_ms;
+                        }
+                    }
+                }
+            }
+
+            if st.aud_stage == 13 && st.aud_pcm_handle != 0 && !st.aud_tfa_probed {
+                st.aud_tfa_probed = true;
+                let _ = crate::power_backend::tfa9874::probe_and_init();
+                unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+                actrl_wr(0, gpr::AUDIO_READY_MAGIC);
+            }
+
+            // Pump queued stereo PCM blocks (max 3 in flight, matching Moto audio_transport.c).
+            if st.aud_stage == 13 && st.aud_pcm_handle != 0 && actrl_rd(3) == 0 && g.audio.is_open() {
+                let head_q = actrl_rd(1);
+                let mut tail_q = actrl_rd(2);
+                let queued_q = head_q.wrapping_sub(tail_q);
+                if queued_q > gpr::AUDIO_SLOTS {
+                    actrl_wr(3, 1);
+                } else {
+                    let drop = actrl_rd(8);
+                    let mut drop_valid = drop != tail_q && drop.wrapping_sub(tail_q) <= queued_q;
+                    if st.aud_pcm_sent == tail_q && drop_valid {
+                        actrl_wr(2, drop);
+                        st.aud_pcm_sent = drop;
+                        tail_q = drop;
+                        drop_valid = false;
+                    }
+                    if st.aud_pcm_sent != tail_q && now_ms >= st.aud_wr_deadline_ms && st.aud_wr_deadline_ms != 0 {
+                        actrl_wr(3, 1);
+                        st.aud_write_err = st.aud_write_err.wrapping_add(1);
+                    } else {
+                        let tx = unsafe { &mut *core::ptr::addr_of_mut!(GPR_TX_BUF) };
+                        while st.aud_pcm_sent.wrapping_sub(tail_q) < gpr::AUDIO_MAX_INFLIGHT && st.aud_pcm_sent != head_q {
+                            if drop_valid && drop.wrapping_sub(tail_q) > st.aud_pcm_sent.wrapping_sub(tail_q) {
+                                break;
+                            }
+                            let slot = st.aud_pcm_sent % gpr::AUDIO_SLOTS;
+                            let frames = actrl_rd(32 + slot as usize);
+                            if frames == 0 || frames > gpr::AUDIO_BLOCK_FRAMES {
+                                actrl_wr(3, 1);
+                                break;
+                            }
+                            let tok = st.aud_pcm_sent.wrapping_add(1);
+                            let n = gpr::build_pcm_write(
+                                tx,
+                                tok,
+                                gpr::AUDIO_IOVA_BASE + slot * gpr::AUDIO_SLOT_BYTES,
+                                gpr::AUDIO_IOVA_MSW,
+                                st.aud_pcm_handle,
+                                frames * 4,
+                            );
+                            if !g.send_data(&mut io, glink::CH_ADSP_APPS, &tx[..n]) {
+                                break;
+                            }
+                            if st.aud_pcm_sent == tail_q {
+                                st.aud_wr_deadline_ms = now_ms.saturating_add(2000);
+                            }
+                            st.aud_pcm_sent = st.aud_pcm_sent.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+
+            // Publish rich AUDIO_DIAG telemetry (words 64..77).
+            actrl_wr(64, st.aud_stage);
+            actrl_wr(65, st.aud_last_cmd_op);
+            actrl_wr(66, st.aud_last_rsp_op);
+            actrl_wr(67, st.aud_last_rsp_st);
+            actrl_wr(68, st.aud_fail_stage);
+            actrl_wr(69, st.aud_pcm_handle);
+            actrl_wr(70, st.aud_pcm_sent);
+            actrl_wr(71, st.aud_pcm_done);
+            actrl_wr(72, st.aud_write_err);
+            actrl_wr(73, st.aud_last_wr_st);
+            actrl_wr(74, g.audio.state_bits());
+            unsafe {
+                actrl_wr(75, ((AUDIO_CB42_VA + 0x058) as *const u32).read_volatile());
+                actrl_wr(76, ((AUDIO_CB42_VA + 0x060) as *const u32).read_volatile());
+                actrl_wr(77, ((AUDIO_CB42_VA + 0x064) as *const u32).read_volatile());
+            }
+            actrl_wr(
+                85,
+                (g.audio.max_free_intent_size() & 0xffff)
+                    | ((g.audio.valid_intent_count() & 0xffff) << 16),
+            );
+            actrl_wr(86, st.aud_last_tx_len);
+        }
+
         // Publish GLINK + battmgr + QRTR telemetry.
         let stage = if st.batt_valid {
             5
@@ -2709,6 +3104,15 @@ mod rt {
             return Some(100);
         }
         let st = unsafe { &*core::ptr::addr_of!(STATE) };
+        #[cfg(daily_audio)]
+        {
+            if st.aud_stage < 13 && st.aud_fail_stage == 0 {
+                return Some(5);
+            }
+            if st.aud_pcm_handle != 0 && actrl_rd(1) != actrl_rd(2) {
+                return Some(2);
+            }
+        }
         if st.accel_state != 1 {
             Some(5)
         } else {
@@ -2727,6 +3131,413 @@ mod rt {
 
 #[cfg(not(test))]
 pub use rt::{accel_sample, battery_percent, battery_reading_full, charge_words, init, poll, wake_ms};
+
+/// Pure AudioReach GPR v2 packet builders and response parser for OnePlus 12
+/// (`adsp_apps` channel, static 3-subgraph 4-module path:
+/// `SH_MEM_EP 0x4001 -> PCM_DEC 0x4003 -> MFC 0x40b6 -> I2S_SINK 0x42c8`).
+pub mod gpr {
+    pub const AUDIO_READY_MAGIC: u32 = 0x3141_4746; // "FGA1"
+    pub const AUDIO_IOVA_BASE: u32 = 0x1000_0000;
+    pub const AUDIO_IOVA_MSW: u32 = 1;
+    pub const AUDIO_RING_BYTES: u32 = 65_536;
+    pub const AUDIO_SLOTS: u32 = 8;
+    pub const AUDIO_BLOCK_FRAMES: u32 = 1024;
+    pub const AUDIO_SLOT_BYTES: u32 = AUDIO_BLOCK_FRAMES * 4;
+    pub const AUDIO_MAX_INFLIGHT: u32 = 3;
+
+    pub const GPR_OP_GRAPH_OPEN: u32 = 0x0100_1000;
+    pub const GPR_OP_GRAPH_PREPARE: u32 = 0x0100_1001;
+    pub const GPR_OP_GRAPH_START: u32 = 0x0100_1002;
+    pub const GPR_OP_GRAPH_STOP: u32 = 0x0100_1003;
+    pub const GPR_OP_GRAPH_CLOSE: u32 = 0x0100_1004;
+    pub const GPR_OP_SET_CFG: u32 = 0x0100_1006;
+    pub const GPR_OP_GET_SPF_STATE: u32 = 0x0100_1021;
+    pub const GPR_OP_SHMEM_MAP: u32 = 0x0100_100c;
+    pub const GPR_OP_PRM_REQ: u32 = 0x0100_100f;
+    pub const GPR_OP_PRM_REL: u32 = 0x0100_1010;
+    pub const GPR_OP_WR_DATA: u32 = 0x0400_100a;
+
+    pub const GPR_RSP_SHMEM_MAP: u32 = 0x0200_1001;
+    pub const GPR_RSP_PRM_REQ: u32 = 0x0200_1002;
+    pub const GPR_RSP_PRM_REL: u32 = 0x0200_1003;
+    pub const GPR_RSP_BASIC: u32 = 0x0200_1005;
+    pub const GPR_RSP_SPF_STATE: u32 = 0x0200_1007;
+    pub const GPR_RSP_WR_DONE: u32 = 0x0500_1004;
+
+    pub const HW_CORE_LPASS: u32 = 1;
+    pub const HW_CORE_DCODEC: u32 = 2;
+    pub const CLOCK_ID_SEC_MI2S_IBIT: u32 = 0x102;
+    pub const SEC_MI2S_IBIT_HZ: u32 = 48_000 * 2 * 32; // 3_072_000 Hz
+
+    pub const SG_I2S_SINK: u32 = 0xb000_0002;
+    pub const SG_MFC: u32 = 0xb000_001c;
+    pub const SG_STREAM: u32 = 0xb000_0001;
+
+    pub const CONT_I2S_SINK: u32 = 0xe000_0002;
+    pub const CONT_MFC: u32 = 0xe000_0024;
+    pub const CONT_STREAM: u32 = 0xe000_0001;
+
+    pub const MIID_SHMEM_EP: u32 = 0x4001;
+    pub const MIID_PCM_DEC: u32 = 0x4003;
+    pub const MIID_MFC: u32 = 0x40b6;
+    pub const MIID_I2S_SINK: u32 = 0x42c8;
+
+    pub const MID_SHMEM_EP: u32 = 0x0700_1000;
+    pub const MID_PCM_DEC: u32 = 0x0700_1005;
+    pub const MID_MFC: u32 = 0x0700_1015;
+    pub const MID_I2S_SINK: u32 = 0x0700_100a;
+
+    struct W<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+    impl<'a> W<'a> {
+        fn new(buf: &'a mut [u8]) -> Self {
+            Self { buf, pos: 0 }
+        }
+        fn u32(&mut self, v: u32) {
+            self.buf[self.pos..self.pos + 4].copy_from_slice(&v.to_le_bytes());
+            self.pos += 4;
+        }
+        fn bytes(&mut self, b: &[u8]) {
+            self.buf[self.pos..self.pos + b.len()].copy_from_slice(b);
+            self.pos += b.len();
+        }
+        fn pad8(&mut self, payload_len: usize) {
+            let p = (8 - (payload_len & 7)) & 7;
+            for _ in 0..p {
+                self.buf[self.pos] = 0;
+                self.pos += 1;
+            }
+        }
+        fn param_hdr(&mut self, miid: u32, pid: u32, plen: usize) {
+            self.u32(miid);
+            self.u32(pid);
+            self.u32(plen as u32);
+            self.u32(0);
+        }
+        fn patch_apm_hdr(&mut self, src: u32, dst: u32, token: u32, opcode: u32) {
+            let total = self.pos;
+            let param_bytes = total - 40;
+            let saved = self.pos;
+            self.pos = 0;
+            self.u32(((total as u32) << 8) | 0x60);
+            self.u32(0x0302);
+            self.u32(src);
+            self.u32(dst);
+            self.u32(token);
+            self.u32(opcode);
+            self.u32(0);
+            self.u32(0);
+            self.u32(0);
+            self.u32(param_bytes as u32);
+            self.pos = saved;
+        }
+        fn reserve_apm_hdr(&mut self) {
+            for _ in 0..10 {
+                self.u32(0);
+            }
+        }
+    }
+
+    fn write_sg_cfg(w: &mut W<'_>, sg: u32, perf_mode: u32, direction: u32, scenario: u32) {
+        w.param_hdr(1, 0x0800_1001, 48);
+        w.u32(1); // num subgraphs
+        w.u32(sg);
+        w.u32(3); // 3 props
+        w.u32(0x0800_100e); w.u32(4); w.u32(perf_mode);
+        w.u32(0x0800_100f); w.u32(4); w.u32(direction);
+        w.u32(0x0800_1010); w.u32(4); w.u32(scenario);
+    }
+
+    fn write_cont_cfg(w: &mut W<'_>, cont: u32, cap_id: u32, pos: u32, frame_us: u32, heap_id: u32) {
+        w.param_hdr(1, 0x0800_1000, 100);
+        w.u32(1); // num containers
+        w.u32(cont);
+        w.u32(7); // 7 props
+        w.u32(0x0800_1011); w.u32(8); w.u32(1); w.u32(cap_id);
+        w.u32(0x0800_1012); w.u32(4); w.u32(pos);
+        w.u32(0x0800_1013); w.u32(4); w.u32(frame_us);
+        w.u32(0x0800_1014); w.u32(4); w.u32(heap_id);
+        w.u32(0x0800_1174); w.u32(4); w.u32(1);
+        w.u32(0x0800_10cb); w.u32(4); w.u32(0xffff_ffff);
+        w.u32(0x0800_124d); w.u32(4); w.u32(1);
+        w.pad8(100);
+    }
+
+    pub fn build_get_spf_state(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.u32((24 << 8) | 0x60);
+        w.u32(0x0302);
+        w.u32(3); // spf_core service port
+        w.u32(1);
+        w.u32(token);
+        w.u32(GPR_OP_GET_SPF_STATE);
+        w.pos
+    }
+
+    pub fn build_prm_hw_core(out: &mut [u8], token: u32, core_id: u32, enable: bool) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        w.param_hdr(2, 0x0800_1032, 8);
+        w.u32(core_id);
+        w.u32(0);
+        if enable {
+            w.param_hdr(2, 0x0800_131d, 0);
+        }
+        w.patch_apm_hdr(7, 2, token, if enable { GPR_OP_PRM_REQ } else { GPR_OP_PRM_REL });
+        w.pos
+    }
+
+    pub fn build_prm_mi2s_clk(out: &mut [u8], token: u32, clk_id: u32, freq_hz: u32, enable: bool) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        if enable {
+            w.param_hdr(2, 0x0800_102c, 20);
+            w.u32(1);
+            w.u32(clk_id);
+            w.u32(freq_hz);
+            w.u32(1); // COUPLE_NO
+            w.u32(0); // CLOCK_ROOT_DEFAULT
+            w.pad8(20);
+        } else {
+            w.param_hdr(2, 0x0800_102c, 8);
+            w.u32(1);
+            w.u32(clk_id);
+        }
+        w.patch_apm_hdr(7, 2, token, if enable { GPR_OP_PRM_REQ } else { GPR_OP_PRM_REL });
+        w.pos
+    }
+
+    pub fn build_graph_open_i2s_sink(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        write_sg_cfg(&mut w, SG_I2S_SINK, 2, 2, 0xffff_ffff);
+        write_cont_cfg(&mut w, CONT_I2S_SINK, 0x0b00_1001, 4, 0x1000, 2);
+        // MODULE_LIST (1 sg/cont, 1 module)
+        w.param_hdr(1, 0x0800_1002, 24);
+        w.u32(1); w.u32(SG_I2S_SINK); w.u32(CONT_I2S_SINK); w.u32(1);
+        w.u32(MID_I2S_SINK); w.u32(MIID_I2S_SINK);
+        // MODULE_PROP (1 module, 1 in / 0 out)
+        w.param_hdr(1, 0x0800_1003, 28);
+        w.u32(1); w.u32(MIID_I2S_SINK); w.u32(1);
+        w.u32(0x0800_1015); w.u32(8); w.u32(1); w.u32(0);
+        w.pad8(28);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_GRAPH_OPEN);
+        w.pos
+    }
+
+    pub fn build_graph_open_mfc(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        write_sg_cfg(&mut w, SG_MFC, 1, 2, 1);
+        write_cont_cfg(&mut w, CONT_MFC, 0x0b00_1000, 2, 0x1000, 2);
+        w.param_hdr(1, 0x0800_1002, 24);
+        w.u32(1); w.u32(SG_MFC); w.u32(CONT_MFC); w.u32(1);
+        w.u32(MID_MFC); w.u32(MIID_MFC);
+        w.param_hdr(1, 0x0800_1003, 28);
+        w.u32(1); w.u32(MIID_MFC); w.u32(1);
+        w.u32(0x0800_1015); w.u32(8); w.u32(1); w.u32(1);
+        w.pad8(28);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_GRAPH_OPEN);
+        w.pos
+    }
+
+    pub fn build_graph_open_stream(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        write_sg_cfg(&mut w, SG_STREAM, 1, 2, 1);
+        write_cont_cfg(&mut w, CONT_STREAM, 0x0b00_1001, 1, 0x1000, 2);
+        w.param_hdr(1, 0x0800_1002, 32);
+        w.u32(1); w.u32(SG_STREAM); w.u32(CONT_STREAM); w.u32(2);
+        w.u32(MID_SHMEM_EP); w.u32(MIID_SHMEM_EP);
+        w.u32(MID_PCM_DEC); w.u32(MIID_PCM_DEC);
+        w.param_hdr(1, 0x0800_1003, 52);
+        w.u32(2);
+        w.u32(MIID_SHMEM_EP); w.u32(1); w.u32(0x0800_1015); w.u32(8); w.u32(0); w.u32(1);
+        w.u32(MIID_PCM_DEC); w.u32(1); w.u32(0x0800_1015); w.u32(8); w.u32(1); w.u32(1);
+        w.pad8(52);
+        w.param_hdr(1, 0x0800_1004, 20);
+        w.u32(1); w.u32(MIID_SHMEM_EP); w.u32(1); w.u32(MIID_PCM_DEC); w.u32(2);
+        w.pad8(20);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_GRAPH_OPEN);
+        w.pos
+    }
+
+    pub fn build_graph_link(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        w.param_hdr(1, 0x0800_1004, 36);
+        w.u32(2);
+        w.u32(MIID_PCM_DEC); w.u32(1); w.u32(MIID_MFC); w.u32(2);
+        w.u32(MIID_MFC); w.u32(1); w.u32(MIID_I2S_SINK); w.u32(2);
+        w.pad8(36);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_GRAPH_OPEN);
+        w.pos
+    }
+
+    pub fn build_set_cfg_stream(out: &mut [u8], token: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        // SH_MEM_EP media format: 48 kHz s16 stereo interleaved
+        let ep_fmt: [u8; 16] = [
+            0x80, 0xbb, 0x00, 0x00, // 48000 Hz
+            16, 0,                  // bit_width = 16
+            1, 1,                   // little-endian, signed
+            16, 0, 15, 0,           // sample_word_size=16, q_factor=15
+            1, 0, 2, 0,             // data_interleaving=1, num_channels=2
+        ];
+        let mut ep_full = [0u8; 18];
+        ep_full[..16].copy_from_slice(&ep_fmt);
+        ep_full[16] = 1; // FL
+        ep_full[17] = 2; // FR
+        w.param_hdr(MIID_SHMEM_EP, 0x0800_100c, 12 + ep_full.len());
+        w.u32(1); w.u32(0x0900_1000); w.u32(ep_full.len() as u32);
+        w.bytes(&ep_full);
+        w.pad8(12 + ep_full.len());
+
+        // PCM_DEC output format: 32-bit Q31 stereo
+        let dec_fmt: [u8; 18] = [
+            32, 0, 1, 0, 32, 0, 31, 0, 1, 0, 3, 0, 0, 0, 2, 0, 1, 2,
+        ];
+        w.param_hdr(MIID_PCM_DEC, 0x0800_1008, 12 + dec_fmt.len());
+        w.u32(1); w.u32(0x0900_1000); w.u32(dec_fmt.len() as u32);
+        w.bytes(&dec_fmt);
+        w.pad8(12 + dec_fmt.len());
+
+        // MFC output format: 48 kHz 32-bit stereo [FL=1, FR=2]
+        w.param_hdr(MIID_MFC, 0x0800_1024, 12);
+        w.u32(48_000);
+        w.u32(32 | (2 << 16));
+        w.u32(1 | (2 << 16));
+        w.pad8(12);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_SET_CFG);
+        w.pos
+    }
+
+    pub fn build_set_cfg_i2s(out: &mut [u8], token: u32, bit_width: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        // Exact PJD110 ACDB HW_INTF_CFG: [intf_idx=0, sd_line_idx=1, ws_src=1 (internal), sync_mode=2]
+        w.param_hdr(MIID_I2S_SINK, 0x0800_1019, 12);
+        w.u32(0);
+        w.u32(1);
+        w.u32(2 | (1 << 16));
+        w.pad8(12);
+        // Media format: 48 kHz, stereo, bit_width (32 or 24), data_format=1 (LPCM)
+        w.param_hdr(MIID_I2S_SINK, 0x0800_1017, 12);
+        w.u32(48_000);
+        w.u32((bit_width & 0xffff) | (2 << 16));
+        w.u32(1);
+        w.pad8(12);
+        // EP media format mode
+        w.param_hdr(MIID_I2S_SINK, 0x0800_1018, 4);
+        w.u32(1);
+        w.pad8(4);
+        w.patch_apm_hdr(0x2003, 1, token, GPR_OP_SET_CFG);
+        w.pos
+    }
+
+    pub fn build_graph_mgmt(out: &mut [u8], token: u32, op: u32) -> usize {
+        let mut w = W::new(out);
+        w.reserve_apm_hdr();
+        w.param_hdr(1, 0x0800_1005, 16);
+        w.u32(3);
+        w.u32(SG_I2S_SINK);
+        w.u32(SG_MFC);
+        w.u32(SG_STREAM);
+        w.patch_apm_hdr(0x2003, 1, token, op);
+        w.pos
+    }
+
+    pub fn build_shmem_map(out: &mut [u8], token: u32, iova_lsw: u32, iova_msw: u32, bytes: u32) -> usize {
+        let mut w = W::new(out);
+        w.u32((44 << 8) | 0x60);
+        w.u32(0x0302);
+        w.u32(0x2003);
+        w.u32(1);
+        w.u32(token);
+        w.u32(GPR_OP_SHMEM_MAP);
+        w.u32(0x10003);
+        w.u32(0);
+        w.u32(iova_lsw);
+        w.u32(iova_msw);
+        w.u32(bytes);
+        w.pos
+    }
+
+    /// Exact 68-byte `DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2` matching Moto `audio_transport.c:1015`.
+    pub fn build_pcm_write(out: &mut [u8], token: u32, iova_lsw: u32, iova_msw: u32, mem_handle: u32, bytes: u32) -> usize {
+        let mut w = W::new(out);
+        w.u32((68 << 8) | 0x60);
+        w.u32(0x0302);
+        w.u32(0x2003);
+        w.u32(MIID_SHMEM_EP);
+        w.u32(token);
+        w.u32(GPR_OP_WR_DATA);
+        w.u32(iova_lsw);
+        w.u32(iova_msw);
+        w.u32(mem_handle);
+        w.u32(bytes);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0x10);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        w.pos
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum GprRsp {
+        SpfState { state: u32 },
+        Prm { op: u32, token: u32, param_id: u32, status: u32 },
+        Basic { token: u32, cmd_op: u32, status: u32 },
+        ShmemMap { token: u32, handle: u32 },
+        WriteDone { token: u32, buf_lsw: u32, handle: u32, status: u32 },
+        Other(u32),
+    }
+
+    #[inline]
+    fn rd_u32(b: &[u8], word: usize) -> u32 {
+        let o = word * 4;
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+
+    pub fn parse_gpr_rx(pkt: &[u8]) -> Option<GprRsp> {
+        if pkt.len() < 24 {
+            return None;
+        }
+        let token = rd_u32(pkt, 4);
+        let opcode = rd_u32(pkt, 5);
+        Some(match opcode {
+            GPR_RSP_SPF_STATE if pkt.len() >= 28 => GprRsp::SpfState { state: rd_u32(pkt, 6) },
+            GPR_RSP_PRM_REQ | GPR_RSP_PRM_REL if pkt.len() >= 32 => GprRsp::Prm {
+                op: opcode,
+                token,
+                param_id: rd_u32(pkt, 6),
+                status: rd_u32(pkt, 7),
+            },
+            GPR_RSP_BASIC if pkt.len() >= 32 => GprRsp::Basic {
+                token,
+                cmd_op: rd_u32(pkt, 6),
+                status: rd_u32(pkt, 7),
+            },
+            GPR_RSP_SHMEM_MAP if pkt.len() >= 28 => GprRsp::ShmemMap {
+                token,
+                handle: rd_u32(pkt, 6),
+            },
+            GPR_RSP_WR_DONE if pkt.len() >= 40 => GprRsp::WriteDone {
+                token,
+                buf_lsw: rd_u32(pkt, 6),
+                handle: rd_u32(pkt, 8),
+                status: rd_u32(pkt, 9),
+            },
+            _ => GprRsp::Other(opcode),
+        })
+    }
+}
 
 // ============================================================================
 // Host unit tests
@@ -3015,5 +3826,127 @@ mod tests {
         assert_eq!(u32::from_le_bytes([rh.payload[0], rh.payload[1], rh.payload[2], rh.payload[3]]), 7);
         assert_eq!(u32::from_le_bytes([rh.payload[4], rh.payload[5], rh.payload[6], rh.payload[7]]), 1);
         assert_eq!(u32::from_le_bytes([rh.payload[8], rh.payload[9], rh.payload[10], rh.payload[11]]), 0x5003);
+    }
+
+    #[test]
+    fn gpr_builders_and_response_parser() {
+        let mut b = [0u8; 512];
+        let n = gpr::build_get_spf_state(&mut b, 1);
+        assert_eq!(n, 24);
+        assert_eq!(u32::from_le_bytes([b[0], b[1], b[2], b[3]]), (24 << 8) | 0x60);
+        assert_eq!(u32::from_le_bytes([b[8], b[9], b[10], b[11]]), 3);
+        assert_eq!(u32::from_le_bytes([b[12], b[13], b[14], b[15]]), 1);
+        assert_eq!(u32::from_le_bytes([b[20], b[21], b[22], b[23]]), 0x0100_1021);
+
+        let n = gpr::build_prm_hw_core(&mut b, 2, gpr::HW_CORE_LPASS, true);
+        assert_eq!(n, 40 + 24 + 16);
+        assert_eq!(u32::from_le_bytes([b[8], b[9], b[10], b[11]]), 7);
+        assert_eq!(u32::from_le_bytes([b[12], b[13], b[14], b[15]]), 2);
+
+        let n = gpr::build_prm_mi2s_clk(&mut b, 3, gpr::CLOCK_ID_SEC_MI2S_IBIT, gpr::SEC_MI2S_IBIT_HZ, true);
+        assert_eq!(n, 40 + 16 + 24);
+        assert_eq!(u32::from_le_bytes([b[56], b[57], b[58], b[59]]), 1);
+        assert_eq!(u32::from_le_bytes([b[60], b[61], b[62], b[63]]), 0x102);
+        assert_eq!(u32::from_le_bytes([b[64], b[65], b[66], b[67]]), 3_072_000);
+
+        let n_sink = gpr::build_graph_open_i2s_sink(&mut b, 4);
+        assert_eq!(n_sink % 8, 0);
+        assert!(n_sink <= 512);
+        let n_mfc = gpr::build_graph_open_mfc(&mut b, 5);
+        assert_eq!(n_mfc % 8, 0);
+        let n_str = gpr::build_graph_open_stream(&mut b, 6);
+        assert_eq!(n_str % 8, 0);
+        assert!(n_str <= 512);
+        let n_lnk = gpr::build_graph_link(&mut b, 7);
+        assert_eq!(n_lnk % 8, 0);
+        let n_cfg = gpr::build_set_cfg_stream(&mut b, 8);
+        assert_eq!(n_cfg % 8, 0);
+        let n_i2s = gpr::build_set_cfg_i2s(&mut b, 9, 32);
+        assert_eq!(n_i2s % 8, 0);
+        let n_mgm = gpr::build_graph_mgmt(&mut b, 10, gpr::GPR_OP_GRAPH_PREPARE);
+        assert_eq!(n_mgm, 40 + 32);
+        let n_map = gpr::build_shmem_map(&mut b, 11, gpr::AUDIO_IOVA_BASE, gpr::AUDIO_IOVA_MSW, gpr::AUDIO_RING_BYTES);
+        assert_eq!(n_map, 44);
+        let n_wr = gpr::build_pcm_write(&mut b, 12, gpr::AUDIO_IOVA_BASE, 1, 0x1234, 4096);
+        assert_eq!(n_wr, 68);
+        assert_eq!(u32::from_le_bytes([b[0], b[1], b[2], b[3]]), (68 << 8) | 0x60);
+        assert_eq!(u32::from_le_bytes([b[12], b[13], b[14], b[15]]), gpr::MIID_SHMEM_EP);
+        assert_eq!(u32::from_le_bytes([b[20], b[21], b[22], b[23]]), gpr::GPR_OP_WR_DATA);
+
+        let mut r = [0u8; 28];
+        r[20..24].copy_from_slice(&gpr::GPR_RSP_SPF_STATE.to_le_bytes());
+        r[24..28].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(gpr::parse_gpr_rx(&r), Some(gpr::GprRsp::SpfState { state: 1 }));
+
+        let mut wd = [0u8; 56];
+        wd[16..20].copy_from_slice(&12u32.to_le_bytes());
+        wd[20..24].copy_from_slice(&gpr::GPR_RSP_WR_DONE.to_le_bytes());
+        wd[24..28].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+        wd[32..36].copy_from_slice(&0x1234u32.to_le_bytes());
+        wd[36..40].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            gpr::parse_gpr_rx(&wd),
+            Some(gpr::GprRsp::WriteDone { token: 12, buf_lsw: 0x1000_0000, handle: 0x1234, status: 0 })
+        );
+    }
+
+    #[test]
+    fn glink_four_channel_adsp_apps() {
+        let mut mem = VecMem::new(0x1_0000);
+        let desc = 0x1000usize;
+        let tx = 0x1100usize;
+        let rx = 0x2000usize;
+        let flen = 0x3000usize;
+        let mut g = glink::Glink::new(desc, tx, flen, rx, flen);
+        let mut got = Vec::<(u16, Vec<u8>)>::new();
+        let mut rx_head = 0usize;
+        let push_rx = |m: &mut VecMem, head: &mut usize, cmd: u16, p1: u16, p2: u32, data: &[u8]| {
+            let mut f = vec![0u8; (8 + data.len() + 7) & !7];
+            f[0..2].copy_from_slice(&cmd.to_le_bytes());
+            f[2..4].copy_from_slice(&p1.to_le_bytes());
+            f[4..8].copy_from_slice(&p2.to_le_bytes());
+            f[8..8 + data.len()].copy_from_slice(data);
+            for b in f {
+                m.wr8(rx + *head, b);
+                *head = (*head + 1) % flen;
+            }
+            m.wr32(desc + 12, *head as u32);
+        };
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        push_rx(&mut mem, &mut rx_head, glink::CMD_VERSION_ACK, 1, glink::GLINK_FEATURE_INTENT_REUSE, &[]);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert!(g.audio.local_open);
+
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN_ACK, glink::CH_ADSP_APPS, 0, &[]);
+        let aname = b"adsp_apps\0";
+        push_rx(&mut mem, &mut rx_head, glink::CMD_OPEN, 11, aname.len() as u32, aname);
+        let mut ib = [0u8; 8];
+        ib[0..4].copy_from_slice(&512u32.to_le_bytes());
+        ib[4..8].copy_from_slice(&91u32.to_le_bytes());
+        push_rx(&mut mem, &mut rx_head, glink::CMD_INTENT, 11, 1, &ib);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert!(g.audio.ready_for_tx() && g.audio.intents_sent);
+
+        let mut spf_rsp = vec![0u8; 8 + 28];
+        spf_rsp[0..4].copy_from_slice(&28u32.to_le_bytes());
+        spf_rsp[28..32].copy_from_slice(&gpr::GPR_RSP_SPF_STATE.to_le_bytes());
+        spf_rsp[32..36].copy_from_slice(&1u32.to_le_bytes());
+        push_rx(&mut mem, &mut rx_head, glink::CMD_TX_DATA, 11, 401, &spf_rsp);
+        g.poll(&mut mem, |l, d| got.push((l, d.to_vec())));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, glink::CH_ADSP_APPS);
+        assert_eq!(gpr::parse_gpr_rx(&got[0].1), Some(gpr::GprRsp::SpfState { state: 1 }));
+
+        // Verify 32-slot capacity + smallest-free-slot eviction keeps large intents.
+        let mut ch = glink::ChannelState::new(glink::CH_ADSP_APPS);
+        for i in 1..=36u32 {
+            ch.push_intent(i, 128);
+        }
+        assert_eq!(ch.valid_intent_count(), 32);
+        assert_eq!(ch.max_free_intent_size(), 128);
+        ch.push_intent(99, 512);
+        assert_eq!(ch.valid_intent_count(), 32);
+        assert_eq!(ch.max_free_intent_size(), 512);
+        assert_eq!(ch.acquire_intent_for(384), Some(99));
     }
 }

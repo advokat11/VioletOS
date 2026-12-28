@@ -44,6 +44,9 @@ static inline seL4_Word board_pa(seL4_Word pa) {
        (pa>=0x81d00000 && pa<0x81f00000) ||
        (pa>=0x9de80000 && pa<0xa3180000)) return pa; // IPCC, AOSS QMP, CB41, SMEM, ADSP DTB + ADSP
 #endif
+#ifdef WAFFLE_AUDIO
+    if(pa==0x150aa000) return pa; // apps-smmu CB42
+#endif
     if(pa>=WAFFLE_DMA_PA && pa<WAFFLE_DMA_PA+WAFFLE_DMA_BYTES) return pa;
     if(pa>=WAFFLE_PANEL && pa<WAFFLE_PANEL+WAFFLE_PANEL_BYTES) return WAFFLE_PANEL_PA+(pa-WAFFLE_PANEL);
     if(pa<0x40000000)

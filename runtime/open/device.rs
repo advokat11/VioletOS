@@ -5037,7 +5037,7 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
+    pub(super) fn sys_audio(&self, verb: &str, mut words: core::str::SplitWhitespace<'_>) -> String {
         match verb {
             "audio" => {
                 let volume = request(GET, VOLUME, 0);

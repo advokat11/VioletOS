@@ -1066,6 +1066,7 @@ mod imp {
                     }
                     _ => String::from("error unsupported shm query\n"),
                 },
+                Some(verb @ ("audio" | "sound")) => self.sys_audio(verb, words),
                 _ => String::from("error unsupported shm query\n"),
             }
         }

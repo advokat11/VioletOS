@@ -30,6 +30,11 @@ enum {
   WAFFLE_ADSP_DIAG_USB_VA = 0x49123000u,
   WAFFLE_ADSP_IPCC_STORAGE_VA = 0x0c105000u,
   WAFFLE_ADSP_SMEM_STORAGE_VA = 0x0cc00000u,
+  WAFFLE_AUDIO_CTRL_POWER_VA = 0x09054000u,
+  WAFFLE_AUDIO_CB42_POWER_VA = 0x09055000u,
+  WAFFLE_AUDIO_CTRL_AUDIO_VA = 0x09040000u,
+  WAFFLE_AUDIO_PCM_AUDIO_VA = 0x09050000u,
+  WAFFLE_AUDIO_DIAG_USB_VA = 0x49190000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
 
@@ -196,6 +201,44 @@ static inline void waffle_adsp_init(void) {
   check(seL4_CNode_Mint(procs[STORAGE].task.caps, 25, CAP_BITS,
                         seL4_CapInitThreadCNode, seL4_CapSMC, SEL4_DEPTH,
                         seL4_AllRights, 0x42000206ul)); /* SCM_PAS_SHUTDOWN */
+}
+#endif
+#ifdef WAFFLE_AUDIO
+static inline void waffle_audio_init(void) {
+  if (!procs[POWER].task.pd) return;
+  seL4_CPtr cframe = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(cframe, &procs[POWER].task, WAFFLE_AUDIO_CTRL_POWER_VA, seL4_AllRights);
+  if (procs[AUDIO].task.pd)
+    map_shared(cframe, &procs[AUDIO].task, WAFFLE_AUDIO_CTRL_AUDIO_VA, seL4_AllRights);
+#ifdef WAFFLE_USB
+  if (procs[USB_DIAG].task.pd)
+    map_shared(cframe, &procs[USB_DIAG].task, WAFFLE_AUDIO_DIAG_USB_VA, seL4_CanRead);
+#endif
+  /* Share existing device frames (CB42 RO, and 64 KiB PCM DMA ring at 0xb2a80000). */
+  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
+    struct device_page d = devices[i];
+    if (d.pa == 0x150aa000u) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[POWER].task.pd, WAFFLE_AUDIO_CB42_POWER_VA,
+                              seL4_CanRead, seL4_ARM_ExecuteNever));
+    } else if (d.pa == 0xb2a00000u && procs[AUDIO].task.pd) {
+      unsigned k_start = 0x80000u >> d.piece_bits;
+      unsigned k_end = 0x90000u >> d.piece_bits;
+      if (k_end <= d.pieces) {
+        for (unsigned k = k_start; k < k_end; k++) {
+          seL4_Word va = WAFFLE_AUDIO_PCM_AUDIO_VA + ((seL4_Word)(k - k_start) << d.piece_bits);
+          ensure_table(&procs[AUDIO].task, va);
+          seL4_CPtr copy = next_slot++;
+          check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                                seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));
+          check(seL4_ARM_Page_Map(copy, procs[AUDIO].task.pd, va,
+                                  seL4_AllRights, seL4_ARM_ExecuteNever));
+        }
+      }
+    }
+  }
 }
 #endif
 #ifdef WAFFLE_WLAN
