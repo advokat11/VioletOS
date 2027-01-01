@@ -92,7 +92,8 @@ def build_radio_net_objects(out, common, run):
 
     pure = REPO / "targets/moto-g-pure"
     sup_mod = module("moto_supplicant_build", pure / "build_supplicant.py")
-    sup_dir = out / "waffle-wpa2"
+    guard_tag = "-guard" if "-fstack-protector-strong" in common else ""
+    sup_dir = out / f"waffle-wpa2{guard_tag}"
     sup_dir.mkdir(exist_ok=True)
     sup_flags = [
         *net_common,
@@ -117,14 +118,14 @@ def build_radio_net_objects(out, common, run):
         "-DCONFIG_SAE",
     ]
     sup_sources = [hostap_root / (n + ".c") for n in sup_mod.FILES] + [
-        pure / "hashes.c",
+        pure / "crypto.c",
         pure / "supplicant.c",
         pure / "supplicant_os.c",
     ]
 
     ip_mod = module("moto_ip_build", pure / "build_ip.py")
     ip_port = pure / "ip"
-    ip_dir = out / "waffle-lwip"
+    ip_dir = out / f"waffle-lwip{guard_tag}"
     ip_dir.mkdir(exist_ok=True)
     ip_flags = [
         *net_common,
@@ -224,6 +225,7 @@ def main():
     common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
               "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic", "-ffunction-sections", "-fdata-sections",
               *cas.c_remap_flags(REPO, out)]
+    service = violet_arch.service_c(common)
     pinc, loader = REPO / "platform/sel4/include", REPO / "platform/sel4/loader"
     run = lambda c, **kw: subprocess.run([str(x) for x in c], cwd=out, check=True, **kw)
     wlan_dir = a.wlan_fw or (REPO / "build/oneplus-12/wlan")
@@ -239,7 +241,7 @@ def main():
         )
         run([*common, "-c", out / "waffle_wlan_fw.S", "-o", out / "waffle_wlan_fw.o"])
         radio_objs.append(out / "waffle_wlan_fw.o")
-        radio_objs.extend(build_radio_net_objects(out, common, run))
+        radio_objs.extend(build_radio_net_objects(out, service, run))
     if not a.qemu:
         os.environ["VIOLET_WAFFLE_BEAM"] = "1"
     defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", f"-DVIOLET_CORES={a.cores}", "-DVIOLET_QEMU", "-DVIOLET_WAFFLE",
@@ -253,18 +255,19 @@ def main():
     os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
     os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
     cflags = [*common, *incs, *defines, "-I", out, "-I", pinc, "-std=gnu11"]
+    scflags = [*service, *incs, *defines, "-I", out, "-I", pinc, "-std=gnu11"]
     shims = []
     for s in (REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c", REPO / "platform/sel4/board/watchdog.c",
               REPO / "targets/qemu/fixture.c", loader / "strings.c", *([] if a.qemu else [HERE / "poweroff.c", HERE / "adsp_smc.c"])):
         shims.append(out / f"component-{s.name}.o")
-        run([*cflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
+        run([*scflags, "-DVIOLET_COMPONENT", "-c", s, "-o", shims[-1]])
     power_objs = []
     if not a.qemu:
         moto_dir = REPO / "targets/moto-g-play-2024"
         for src_c, obj_name in ((moto_dir / "ssc_wire.c", "waffle_ssc_wire.o"),
                                 (HERE / "fastrpc_vfs.c", "waffle_fastrpc_vfs.o")):
             obj_p = out / obj_name
-            run([*common, "-mgeneral-regs-only", "-std=gnu11", "-I", moto_dir, "-I", HERE,
+            run([*service, "-mgeneral-regs-only", "-std=gnu11", "-I", moto_dir, "-I", HERE,
                  "-c", src_c, "-o", obj_p])
             power_objs.append(obj_p)
     packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu",

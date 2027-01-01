@@ -129,13 +129,20 @@ pub const HSEND: u32 = 27;
 /// error if Storage refused it, or none was asked (a bridge started again
 /// has none: EIO).
 pub const HTAKE: u32 = 28;
+/// statfs() of /data for the app: words [the volume's blocks, the blocks
+/// the app may still use, the volume's files, the files it may still make],
+/// in 4 KiB blocks (Storage's STATFS: the least of its quota and of the
+/// volume above the system's reserve). All zeros with no data volume. The
+/// path is /data itself; the answer is the asking app's whatever it names.
+pub const STATFS: u32 = 29;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 
 /// A request to Storage's filesystem server of `arg` bytes in the window
-/// (services/storage/vfsproto.rs), one of UNLOCK, DISK_INFO, APPS_SEAL and
-/// APPS_CHECK only, with no path: its answer (vfsproto `REPLY` onwards) in
-/// the window, words [status, epoch, value low, high, more, length].
+/// (services/storage/vfsproto.rs), one of UNLOCK, DISK_INFO, STATFS (the
+/// volume's own counts), APPS_SEAL and APPS_CHECK only, with no path: its
+/// answer (vfsproto `REPLY` onwards) in the window, words [status, epoch,
+/// value low, high, more, length].
 pub const RELAY: u32 = 30;
 /// Sectors of the installed apps' extent: Runtime's APPSTORE request words
 /// [op (GET or EXECUTE)], `value` (never with vfsproto's VFS bit nor the

@@ -120,42 +120,24 @@ pub(crate) fn prefix(text: &str) -> Option<(usize, u16)> {
     if possible { atlas().and_then(|a| a.prefix(text)) } else { None }
 }
 
-pub(crate) fn units(mut text: &str) -> impl Iterator<Item = Unit> + '_ {
+pub(crate) fn units(text: &str) -> impl Iterator<Item = Unit> + '_ {
+    units_to(text).map(|u| u.1)
+}
+/// The same, and where in the text each of them ends.
+pub(crate) fn units_to(text: &str) -> impl Iterator<Item = (usize, Unit)> + '_ {
+    let mut at = 0;
     std::iter::from_fn(move || loop {
-        let ch = text.chars().next()?;
-        let end = ch.len_utf8();
-        if let Some((end, glyph)) = prefix(text) {
-            text = &text[end..];
-            return Some(Unit::Emoji(glyph));
+        let rest = &text[at..];
+        let ch = rest.chars().next()?;
+        if let Some((size, glyph)) = prefix(rest) {
+            at += size;
+            return Some((at, Unit::Emoji(glyph)));
         }
-        text = &text[end..];
+        at += ch.len_utf8();
         if !matches!(ch, '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' | '\u{e0020}'..='\u{e007f}') {
-            return Some(Unit::Text(ch));
+            return Some((at, Unit::Text(ch)));
         }
     })
-}
-
-/// The previous caret stop: a complete supported emoji sequence or one character.
-pub(crate) fn last_start(text: &str) -> Option<usize> {
-    let last = text.chars().next_back()?;
-    if !last.is_ascii() {
-        if let Some(atlas) = atlas() {
-            let mut first = None;
-            for (at, _) in text.char_indices().rev() {
-                if text.len() - at > atlas.max_bytes { break; }
-                if atlas.lookup.contains_key(&text[at..]) { first = Some(at); }
-            }
-            if first.is_some() { return first; }
-        }
-    }
-    Some(text.len() - last.len_utf8())
-}
-
-/// Remove a complete supported emoji sequence, otherwise the last character.
-pub(crate) fn pop(text: &mut String) -> bool {
-    let Some(at) = last_start(text) else { return false };
-    text.truncate(at);
-    true
 }
 
 /// Draw the native pixels with nearest-neighbor scaling and the same clipping as text.
@@ -194,13 +176,13 @@ mod tests {
             assert!(!e.name.is_empty());
             assert_eq!(prefix(e.text), Some((e.text.len(), e.glyph)));
             let mut text = format!("a{}", e.text);
-            assert!(pop(&mut text));
+            assert!(crate::boundary::pop(&mut text));
             assert_eq!(text, "a");
         }
         for s in ["😀", "👍🏽", "🇺🇸", "1️⃣", "👨‍👩‍👧‍👦", "❤️"] {
             assert!(matches!(units(s).collect::<Vec<_>>().as_slice(), [Unit::Emoji(_)]), "{s}");
             let mut text = format!("a{s}");
-            assert!(pop(&mut text));
+            assert!(crate::boundary::pop(&mut text));
             assert_eq!(text, "a");
         }
         assert!(matches!(units("©©️⚙︎").collect::<Vec<_>>().as_slice(),

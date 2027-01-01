@@ -36,6 +36,12 @@ extern "C" {
     fn open_irq_ack(handler: u32) -> i32;
     fn open_wait(notification: u32) -> u32;
     fn open_poll(notification: u32) -> u32;
+    fn open_build_epoch() -> u64;
+}
+
+/// Seconds since 1970 when this image was built.
+pub fn build_epoch() -> u64 {
+    unsafe { open_build_epoch() }
 }
 
 /// The timer the supervisor wires to a notification bound to this thread
@@ -133,10 +139,14 @@ pub fn timer_disarm() {
 /// timer: only it wakes this wait, app calls stay queued), so a Runtime
 /// worker can finish a request. Without the timer, yield.
 pub fn pause() {
+    pause_us(500)
+}
+/// The same for so many microseconds.
+pub fn pause_us(us: u32) {
     if !timer_ready() {
         return yield_now();
     }
-    timer_arm(500_000);
+    timer_arm(u64::from(us) * 1000);
     unsafe { open_wait(SLOT_WAKE) };
     timer_disarm();
 }
@@ -368,10 +378,16 @@ pub fn tier_foreground() -> Tier {
 /// (10 Dec: Home's Edit mode drew a frame every 25 ms on its one core while the two big cores beside
 /// it stood idle) thread `slot` of an app in `tier`: the app in front's first thread on its core, its
 /// other threads on the big cores of its family (cores.rs `family`), so work it splits runs side by side.
+/// With fewer cores all of them share the one of the app in front (the emulator, the Moto G Pure): there its first thread, which draws and
+/// takes the touches, goes before the others by one step, and they have what it leaves: a list that is read or a download that is unpacked
+/// beside it does not hold a frame up. (Only with budgets: without them they would be under the apps behind.)
 pub fn tier_thread(tier: Tier, slot: usize) -> Tier {
     let front = super::cores::front(cores());
-    if slot == 0 || tier.core != front || cores() < 8 {
+    if slot == 0 || tier.core != front {
         return tier;
+    }
+    if cores() < 8 {
+        return if mcs() { Tier { priority: tier.priority - 1, ..tier } } else { tier };
     }
     Tier { core: super::cores::family(slot - 1, cores()), ..tier }
 }
@@ -699,6 +715,8 @@ pub fn counter_hz() -> u64 {
     unsafe { core::arch::asm!("mrc p15, 0, {f}, c14, c0, 0", f = out(reg) f) };
     u64::from(f.max(1))
 }
+#[path = "../../services/hwseed.rs"]
+mod hwseed;
 /// Seed the runtime's generator from timer jitter: the counter read after
 /// each yield to the other processes (how long a round of them takes varies
 /// with their work, interrupts, caches and the other cores). False, with a
@@ -709,9 +727,14 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
         yield_now();
         counter() as u32
     });
-    // "entropy: seeded from timer jitter" (no hardware source reaches this
-    // process), or "entropy: too little timer jitter": no app will start.
-    let how = if drbg.seeded() { "seeded from" } else { "too little" };
+    // "entropy: seeded from the hardware source and timer jitter", "entropy:
+    // seeded from timer jitter" (the hardware gave nothing this boot), or
+    // "entropy: too little timer jitter": no app will start.
+    let how = match (drbg.seeded(), drbg.hardware) {
+        (true, true) => "seeded from the hardware source and",
+        (true, false) => "seeded from",
+        _ => "too little",
+    };
     crate::log!("entropy: {} timer jitter ({} bits credited to {} samples)", how, bits, samples);
     drbg.seeded()
 }
@@ -719,6 +742,10 @@ pub fn entropy_collect(drbg: &mut super::entropy::Drbg) -> bool {
 /// The runtime's generator, seeded if `entropy_collect` could.
 pub fn entropy_boot() -> super::entropy::Drbg {
     let mut drbg = super::entropy::Drbg::new(super::sentinel::sha256);
+    if let Some(mut seed) = unsafe { hwseed::take(hwseed::OPEN) } {
+        drbg.mix_hardware(&seed);
+        hwseed::wipe(&mut seed);
+    }
     entropy_collect(&mut drbg);
     drbg
 }

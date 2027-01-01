@@ -131,10 +131,10 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
         let (words, out) = serve(e, 1, op, a, b, fields);
         assert_eq!((words[0], words[1], words[2], out.len()), (wire::REPLY_MAGIC, 1, wire::V_BAD, 0), "op {} a {} b {} {:?}", op, a, b, fields);
     };
-    // No such origin, no such capability (8 is reserved for pairing, 15 is past the last: the
-    // paired Mac's model is 12, the phone's position 13, USB serial 14), wrong field counts.
+    // No such origin, no such capability (8 is reserved for pairing, 16 is past the last: the
+    // paired Mac's model is 12, the phone's position 13, USB serial 14, the diary 15), wrong field counts.
     bad(&mut e, wire::OP_ASK, 3, Cap::Net as u8, &[b"home", b"caps: net"]);
-    bad(&mut e, wire::OP_ASK, 0, 15, &[b"home", b"caps: net"]);
+    bad(&mut e, wire::OP_ASK, 0, 16, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 8, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", b"caps: net", b"extra"]);
@@ -148,7 +148,7 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b"", &[b'/'; wire::PATH_MAX + 1]]);
     bad(&mut e, wire::OP_EXEC, 2, 0, &[b"notes", b"/apps/other/x"]);
     bad(&mut e, wire::OP_SYS, 0, 0, &[]);
-    bad(&mut e, wire::OP_RECORD, 15, 1, &[b"notes"]);
+    bad(&mut e, wire::OP_RECORD, 16, 1, &[b"notes"]);
     bad(&mut e, wire::OP_RECORD, 0, 2, &[b"notes"]);
     bad(&mut e, wire::OP_EXPORT, 0, 0, &[b"x"]);
     // Operations that do not exist, and the scorer's where there is none.
@@ -260,7 +260,7 @@ fn the_stub_answers_exactly_what_the_sentinel_decides() {
     let long = format!("log {}", "x".repeat(5000));
     let accented = format!("{} join", "\u{e9}".repeat(40));
     for line in [
-        "open /apps/notes", "launch notes", "install x", "install-app x abc Title", "uninstall x", "shield-agent push abc", "shield-mode strict", "shield-release notes", "update check", "wifi join home", "wifi leave",
+        "open /apps/notes", "launch notes", "install x", "install-app x abc Title", "uninstall x", "shield-agent push abc", "shield-mode strict", "shield-release notes", "update check", "wifi join home", "wifi leave", "wifi resume",
         "wifi scan", "wifi", "relay on", "relay", "mic on", "sound 440", "volume 5", "home", "status", "get city", "set city Paris", "time", "wakelock on", "", "   ", "  wifi   join  x ",
         long.as_str(), accented.as_str(),
     ] {
@@ -455,6 +455,35 @@ fn the_sealing_key_is_the_phones() {
     let (words, out) = serve(&mut none, 8, wire::OP_RECORD, Cap::Net as u8, 1, &[b"notes"]);
     assert_eq!((words[2], out.len()), (wire::V_DENY, 0));
     assert_eq!(none.grants().answer("notes", decide::Cap::Net), Some(true), "held for this start");
+}
+
+/// The Moto G Play's key comes with /data, after the first requests
+/// (process.rs `sealing_key`). It seals and opens from then on, keeps what
+/// was answered before, and no second key takes its place.
+#[test]
+fn a_key_that_comes_late_is_taken_once() {
+    use engine::seal;
+    let (mine, shared) = (seal::master(&[7; 32]), seal::master(&[8; 32]));
+    let mut before = Engine::new(mine);
+    serve(&mut before, 1, wire::OP_RECORD, Cap::Mic as u8, 1, &[b"notes"]);
+    let store = serve(&mut before, 2, wire::OP_EXPORT, 0, 0, &[]).1;
+
+    let mut late = Engine::unkeyed();
+    assert!(!late.keyed());
+    serve(&mut late, 1, wire::OP_RECORD, Cap::Net as u8, 1, &[b"maps"]);
+    assert_eq!(serve(&mut late, 2, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_DENY);
+    late.key(mine);
+    assert!(late.keyed());
+    assert_eq!(late.grants().answer("maps", decide::Cap::Net), Some(true));
+    assert_eq!(serve(&mut late, 3, wire::OP_EXPORT, 0, 0, &[]).0[2], wire::V_ALLOW);
+    late.key(shared);
+    let forged = serve(&mut Engine::new(shared), 1, wire::OP_SEAL, 0, 0, &[b"shield-mode", b"off"]).1;
+    assert_eq!(serve(&mut late, 4, wire::OP_UNSEAL, 0, 0, &[b"shield-mode", &forged]).0[2], wire::V_DENY);
+
+    let mut late = Engine::unkeyed();
+    late.key(mine);
+    assert_eq!(serve(&mut late, 1, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_ALLOW);
+    assert_eq!(late.grants().answer("notes", decide::Cap::Mic), Some(true));
 }
 
 fn unhex(s: &str) -> Vec<u8> {

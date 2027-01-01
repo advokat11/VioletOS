@@ -17,6 +17,20 @@ import Foundation
         let workspace = root.appendingPathComponent("mac-builds")
         try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         let helper = BuildCardHistory(support: root, workspace: workspace, gitExecutable: URL(fileURLWithPath: "/usr/bin/git"))
+        // The capability validator returns realpath (/private/tmp), while Foundation
+        // standardizes the checkout and the ticket workspace to /tmp.
+        let checkout = URL(fileURLWithPath: "/private/tmp/card-checkout-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: checkout) }
+        let projectFolder = checkout.appendingPathComponent("trainer")
+        let app = projectFolder.appendingPathComponent("apps/trainer")
+        try fm.createDirectory(at: app.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try Data("[package]\nname = \"trainer\"\n".utf8).write(to: app.appendingPathComponent("Cargo.toml"))
+        try Data("fn main() {}".utf8).write(to: app.appendingPathComponent("src/main.rs"))
+        let intent = BuildCardHistory.freshSource(in: projectFolder, package: "trainer",
+            work: checkout.standardizedFileURL, scratch: root, title: "Trainer")
+        guard let ticket = try helper.beginToolBuild(workspace: projectFolder, package: "trainer", fresh: intent)
+        else { throw Failed(message: "checkout build lost its registration") }
+        helper.cancelToolBuild(ticket)
         let ownerChoice = AppLanguagePolicy.requested(in: "Make a new C app called Coral Tap for Violet Preview.")
         let coral = try helper.prepareCard(buildID: UUID(), title: "Coral Tap", proposedPackage: "coraltap",
             brief: "A C tap counter that starts at zero", replacing: nil, liveLanguage: nil,
@@ -275,6 +289,15 @@ import Foundation
         try check(PreviewToolBuild.confirmedTarget(requested: "phone", before: "preview", after: "preview") == nil &&
                   PreviewToolBuild.confirmedTarget(requested: "preview", before: "preview", after: "other") == nil &&
                   PreviewToolBuild.confirmedTarget(requested: nil, before: nil, after: nil) == nil, "unverified install target")
+        try check(PreviewToolBuild.localInstall(requested: nil, before: nil, after: nil, sameGuest: true, stagedID: "draft"),
+                  "a staged local RAM install survives an offline PhoneLink")
+        for (requested, before, after, sameGuest, draft): (String?, String?, String?, Bool, String?) in [
+            ("phone", nil, nil, true, "draft"), (nil, "preview", nil, true, "draft"),
+            (nil, nil, "other", true, "draft"), (nil, nil, nil, false, "draft"), (nil, nil, nil, true, nil)
+        ] {
+            try check(!PreviewToolBuild.localInstall(requested: requested, before: before, after: after,
+                sameGuest: sameGuest, stagedID: draft), "invalid local install accepted")
+        }
         guard direct.matches(package: direct.package, file: toolArtifact, binary: bytes),
               let target = PreviewToolBuild.confirmedTarget(requested: "preview", before: "preview", after: "preview") else {
             throw Failed(message: "confirmed artifact and Preview did not match")

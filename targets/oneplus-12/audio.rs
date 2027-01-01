@@ -29,6 +29,18 @@ const POWER_SLOT: u32 = 6;
 static mut PEAK: u32 = 0;
 static mut AMPS_ON: bool = false;
 static mut USED: usize = 0;
+static mut PLAYS: (u32, u32) = (0, 0);
+
+#[inline]
+fn plays() -> u32 {
+    let tail = read(2);
+    unsafe {
+        if PLAYS.0 != tail {
+            PLAYS = (tail, ticks());
+        }
+    }
+    tail
+}
 
 #[inline]
 fn read(i: usize) -> u32 {
@@ -65,6 +77,7 @@ pub struct Inputs {
     pub up: bool,
     pub down: bool,
     pub headphones: bool,
+    pub headset_mic: bool,
 }
 
 /// Always report speakers + hardware buttons at service startup because `STORAGE`
@@ -80,6 +93,7 @@ pub fn inputs() -> Inputs {
         up: (keys & 5) == 5,
         down: (keys & 6) == 6,
         headphones: false,
+        headset_mic: false,
     }
 }
 
@@ -95,8 +109,37 @@ pub fn route(_headphones: bool) -> bool {
 
 pub fn start(headphones: bool) -> bool {
     let enabled = read(0) == READY_MAGIC && read(3) == 0 && route(headphones);
-    unsafe { AMPS_ON = enabled };
+    unsafe {
+        AMPS_ON = enabled;
+        PLAYS = (read(2), ticks());
+    }
     enabled
+}
+
+/// Smoothly fade queued samples not yet played by the ADSP.
+pub fn fade(to: fn(i16, i32) -> i16) {
+    flush();
+    let (tail, head) = (plays(), read(1));
+    if head.wrapping_sub(tail) > SLOTS {
+        return;
+    }
+    barrier();
+    let mut at = -((unsafe { ticks().wrapping_sub(PLAYS.1) / (ticks_per_ms / 48).max(1) }).min(BLOCK as u32) as i32);
+    for block in 0..head.wrapping_sub(tail) {
+        let slot = (tail.wrapping_add(block) % SLOTS) as usize;
+        for i in 0..(read(SLOT_FRAMES_BASE + slot) as usize).min(BLOCK) {
+            if at >= 0 {
+                unsafe {
+                    let sample = PCM.add(slot * BLOCK + i);
+                    let old = sample.read_volatile();
+                    let (l, r) = (to(old as i16, at), to((old >> 16) as i16, at));
+                    sample.write_volatile(u32::from(l as u16) | (u32::from(r as u16) << 16));
+                }
+            }
+            at += 1;
+        }
+    }
+    barrier();
 }
 
 pub fn stop() {
@@ -115,7 +158,7 @@ pub fn writable() -> usize {
     if read(0) != READY_MAGIC {
         return 0;
     }
-    let tail = read(2);
+    let tail = plays();
     let queued = read(1).wrapping_sub(tail);
     barrier();
     if read(3) != 0 && unsafe { AMPS_ON } {
@@ -147,14 +190,15 @@ pub fn write(frames: &[[i16; 2]]) {
 
 pub fn drained() -> bool {
     flush();
-    read(1) == read(2) || read(3) != 0
+    read(1) == plays() || read(3) != 0
 }
 
 pub fn publish(_: u32, _: u32, _: u32, _: u32) {}
-pub fn mic_start() -> bool { false }
+pub fn mic_start(_headset: bool) -> bool { false }
 pub fn mic_stop() {}
 pub fn mic_read(_: &mut [i16]) -> usize { 0 }
 pub fn publish_mic(_: u32, _: u32) {}
+pub fn reference() -> i16 { 0 }
 
 pub fn request() -> Option<u32> {
     static mut SEEN: u32 = 0;

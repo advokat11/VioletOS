@@ -200,9 +200,7 @@ final class HostModel: ObservableObject {
         localCompanionDirectory = isolatedCompanion
             ? support.appendingPathComponent("local-companion", isDirectory: true)
             : repo.appendingPathComponent("build/local-companion", isDirectory: true)
-        voiceEnvironmentTarget = (hasLocalCheckout && !AgentIsolation.isIsolated)
-            ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
-            : support.appendingPathComponent("voice-env", isDirectory: true)
+        voiceEnvironmentTarget = AgentIsolation.voiceDirectory(support)
         let stored = Store.initial
         let initial = stored ?? Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
         promotionService = PromotionService(supportDirectory: support)
@@ -1296,7 +1294,7 @@ final class HostModel: ObservableObject {
             backend: Emulator.shared,
             contextProvider: { [weak self] in
                 let ctx = self?.readEmulatorContextSnapshot() ?? (workspace: nil, phoneKey: nil)
-                return CapabilityExecutionContext(
+                var executionContext = CapabilityExecutionContext(
                     caller: .http,
                     supportDirectory: Emulator.shared.supportDirectory,
                     activeWorkspace: ctx.workspace,
@@ -1304,6 +1302,9 @@ final class HostModel: ObservableObject {
                     activePhoneKey: ctx.phoneKey,
                     isEmulatorTarget: true
                 )
+                executionContext.appAPISession = Emulator.capturePreviewAppAPISession()
+                executionContext.appAPIDeadlineUptimeNs = DispatchTime.now().uptimeNanoseconds &+ AppAPIWire.defaultTimeoutNs
+                return executionContext
             }
         )
     }
@@ -1325,6 +1326,7 @@ final class HostModel: ObservableObject {
         title: String,
         workspace: URL?,
         artifactURL: URL?,
+        isVBDL: Bool,
         bytes: Int
     ) -> String? {
         emulatorTenant?.syncEmulatorInstalledApp(
@@ -1334,8 +1336,8 @@ final class HostModel: ObservableObject {
             artifactURL: artifactURL,
             bytes: bytes
         )
-        let retained = emulatorTenant.flatMap { InstalledPythonSources.source(package: name, workspace: $0.workspace) }
-        if let target = emulatorTenant?.workspace, InstalledPythonSources.hasRecord(package: name, workspace: target), retained == nil {
+        guard let files = InstalledPythonSources.promotionFiles(package: name, installedWorkspace: emulatorTenant?.workspace,
+                                                               isVBDL: isVBDL, artifact: artifactURL, workspace: workspace) else {
             issue = InstalledPythonSources.damagedMessage
             return nil
         }
@@ -1344,8 +1346,8 @@ final class HostModel: ObservableObject {
             targetName: name,
             title: title,
             summary: "Verified in Preview",
-            artifactPath: retained?.artifact.path ?? artifactURL?.path,
-            workspacePath: retained?.workspace.path ?? workspace?.path
+            artifactPath: files.artifact?.path,
+            workspacePath: files.workspace?.path
         ).id
     }
 
@@ -1715,6 +1717,12 @@ final class HostModel: ObservableObject {
     }
 
     private func wirePlaces() {
+        MacChat.shared.phoneAction = { [weak self] peer, action, arguments, reply in
+            guard let phone = self?.physicalTenant, phone.phone?.key == peer else {
+                return reply(["ok": false, "reason": "The requesting phone is no longer selected."])
+            }
+            phone.chatAction(action, arguments: arguments, reply: reply)
+        }
         MacChat.shared.places = MacChat.Places(
             facts: { [weak self] asker in self?.buildPlaceFacts(asker) ?? BuildPlace.Facts() },
             isHandset: { [weak self] key in self?.saved.phones.contains { $0.key == key && !$0.isEmulator } ?? false },
@@ -1919,6 +1927,8 @@ final class HostModel: ObservableObject {
         return engine.decision.refusal
     }
 
+    private var preparingPhoneMods = Set<String>()
+
     /// A chat message from a phone that shows the Mac's chats.
     @MainActor func phoneChat(_ message: [String: Any], from phone: AgentModel) {
         guard phone.peer.chats, let key = phone.phone?.key else { return }
@@ -1932,6 +1942,7 @@ final class HostModel: ObservableObject {
             else { phone.sendChat(chatList) }
         case "chat_say":
             guard let say = PhoneChats.Say(message) else { return }
+            if preparingPhoneMods.contains(say.mid) { return }
             guard say.id == store.currentID else {
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: PhoneChats.gone))
                 phone.sendChat(chatList)
@@ -1952,6 +1963,21 @@ final class HostModel: ObservableObject {
                 if new { VoiceChat.log("new chat: a phone started \(say.id.prefix(8))"); engine.newChat(id: say.id); currentChatChanged() }
                 else if say.id != engine.chatID { VoiceChat.log("chat: a phone wrote in \(say.id.prefix(8))"); engine.open(say.id); currentChatChanged() }
                 if !engine.answersLocally, engine.status == .off { engine.start() }
+                if let package = say.modPackage {
+                    preparingPhoneMods.insert(say.mid)
+                    Task { @MainActor in
+                        defer { self.preparingPhoneMods.remove(say.mid) }
+                        do {
+                            let target = try await phone.preparePhoneMod(package: package, chatID: say.id)
+                            guard phone.phone?.key == key, self.physicalPhone?.key == key, engine.chatID == say.id else { throw BuildCardHistory.Failure.staleBuild }
+                            let sent = engine.send(QueuedMessage(text: say.text, modTarget: target, via: "phone", from: key, mid: say.mid))
+                            phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: sent ? nil : "Could not start this Mod. Try again."))
+                        } catch {
+                            phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: "Could not prepare the selected app’s private Mod: " + error.localizedDescription))
+                        }
+                    }
+                    return
+                }
                 let sent = engine.send(say.text, via: "phone", from: key, mid: say.mid)
                 phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid,
                                                error: store.persistenceError ?? (sent ? nil : (engine.notice ?? chatRefusal(store.currentModel) ?? "Your Mac couldn’t take this message. Try again."))))
@@ -2484,7 +2510,8 @@ final class HostModel: ObservableObject {
 
     /// The voice environment Settings owns. A developer checkout's environment is not: it is left alone.
     private var ownsVoiceEnvironment: Bool {
-        voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL
+        guard let active = VoiceAgent.environment(repo: repo, support: support) else { return true }
+        return active.standardizedFileURL == voiceEnvironmentTarget.standardizedFileURL
     }
 
     private var modelRemover: ModelAssetRemover {
@@ -2672,6 +2699,41 @@ final class HostModel: ObservableObject {
             setup?.requestedLocal([unit])
         }
         modelInstaller.install(modelID: id)
+    }
+
+    var voiceNeedsAttention: Bool {
+        guard localRunEnabled, !madeUpRun, !hostDownloadingVoiceModels else { return false }
+        return macModels.speechFailed || tenants.values.contains {
+            $0.online && $0.backendKind != .bro && !$0.voiceReady && !$0.voiceStarting &&
+                ($0.voiceStartupError != nil || (!$0.voiceModelsDownloaded && setup?.record.voice == true))
+        }
+    }
+
+    func retryVoice() {
+        refreshLocalModels(forceProbe: true)
+        guard localInstalled.speech else { return repairVoice() }
+        macModels.startSpeech()
+        for tenant in tenants.values { tenant.retryPhoneVoice() }
+    }
+
+    func repairVoice() {
+        guard !importingInkling, !modelInstaller.isBusy else {
+            modelActionMessage = "Wait for the current installation to finish, then retry."
+            return
+        }
+        guard !refusedInstall([.speechStack]) else { return }
+        guard !macModels.speechLoaded, macModels.speech != .starting,
+              !tenants.values.contains(where: { $0.voiceReady || $0.voiceStarting }) else {
+            modelActionMessage = "Speech is in use. Retry the phone connection first."
+            return
+        }
+        setup?.requestedLocal([.speechStack])
+        modelActionMessage = nil
+        // A failed warmup is sticky until an explicit start. Allow the installer
+        // completion to warm the repaired daemon even with no phone connected.
+        macModels.stop(.speechStack)
+        VoiceAgent.stopSharedModels()
+        modelInstaller.repairSpeech()
     }
 
     func installAllLocalVoice() {
@@ -2889,7 +2951,7 @@ final class HostModel: ObservableObject {
         // local models chosen at setup and not all here (the app quit mid-download): carry on, unless the user stopped it
         // never in a made-up or scripted run
         let madeUp = madeUpRun
-        if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
+        if localRunEnabled, LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
             switch SetupPlan.installRequest(LocalWait.resumeUnits(record: onboarding.record, snapshot: modelInstallSnapshot)) {
             case .both: modelInstaller.installAllLocalVoice()
@@ -2914,7 +2976,7 @@ final class HostModel: ObservableObject {
         ownerOS.appEnds()
         // a download the next launch takes up again ends with the app (its partial files stay); any other is left
         // to finish by itself, as before
-        if onboarding.record.path?.wantsLocal == true, !onboarding.record.localPaused {
+        if onboarding.record.path?.wantsLocal == true || onboarding.record.voice == true, !onboarding.record.localPaused {
             modelInstaller.cancel(modelID: nil)
         }
         endPairing()

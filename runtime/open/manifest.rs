@@ -11,6 +11,7 @@
 //!     installed as /apps/NAME (its entrypoint and the helpers it starts);
 //!   - none otherwise: its own /data, the screen and touch.
 use super::Files;
+use super::paths::{Seen, Writ};
 use super::policy::{self, Cap, Decision, Grants, Origin, Profile};
 use super::Runtime;
 use alloc::string::String;
@@ -22,18 +23,37 @@ pub const MANIFESTS: &str = "/apps/.manifests";
 /// The user's answers to consent prompts (policy.rs `Grants`). No app can
 /// reach a /data name that starts with '.' (policy.rs `path_rule`).
 pub const GRANTS: &str = "/data/.grants";
+// Settings owns this device preference. Never record automatic access as a user grant.
+const INTERNET_PREF: &str = "/data/.auto-internet";
 /// Shared settings ("get" and "set" in /dev/violet/sys). They used to be
 /// /data/settings, which is the Settings app's own name now.
 pub const SETTINGS: &str = "/data/.settings";
 const OLD_SETTINGS: &str = "/data/settings";
+/// The app that was deleted last while it may still come back, and the number
+/// of the installed apps' directory that is the first without it: "NAME N".
+/// It is on the disk before that directory is written (`note_removed`), so a
+/// start after a power cut knows whose data is left over (`drop_removed`).
+pub const REMOVED: &str = "/data/.removed";
+/// How long it may.
+pub const COMES_BACK_NS: u64 = 120_000_000_000;
+/// So many files and folders of an app are looked at to say how much it keeps.
+const COUNTED: usize = 600;
+struct Removed {
+    name: String,
+    generation: u32,
+    /// (0: noted before this start, so it does not)
+    until: u64,
+}
 
 #[derive(Default)]
 pub struct Book {
     table: &'static str,
     pub grants: Grants,
+    ask_internet: bool,
     /// (pid, capability bit) already logged as refused, so a retrying app
     /// does not fill the log.
     told: Vec<(u32, u16)>,
+    removed: Option<Removed>,
 }
 
 impl Book {
@@ -51,7 +71,13 @@ impl Book {
             }
         }
         log!("policy: {} app manifests in the image, {} apps with answers", table.matches("\n@").count() + table.starts_with('@') as usize, grants.rows.len());
-        Book { table, grants, told: Vec::new() }
+        let removed = fs.with(REMOVED, |d| {
+            let (name, generation) = core::str::from_utf8(d).ok()?.trim_end().split_once(' ')?;
+            Some(Removed { name: String::from(name), generation: generation.parse().ok()?, until: 0 })
+        });
+        // (nothing chosen in Settings yet, or a file that says neither: ask)
+        let ask_internet = fs.with(INTERNET_PREF, |bytes| bytes != b"on").unwrap_or(true);
+        Book { table, grants, ask_internet, told: Vec::new(), removed: removed.flatten() }
     }
     /// A built-in app shares /data that an app of this name would own.
     pub fn reserved(&self, name: &str) -> bool {
@@ -67,10 +93,7 @@ impl Book {
 /// (system/sentinel/decide.rs `Profile::parse`). Only to tell the person which powers an app
 /// was asked about (Settings › Privacy): what an app may do is still the Sentinel's answer.
 fn declares(text: &str, cap: Cap) -> bool {
-    text.lines()
-        .filter_map(|l| l.split('#').next().and_then(|l| l.split_once(':')))
-        .filter(|(key, _)| key.trim() == "caps")
-        .any(|(_, rest)| rest.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == cap.name()))
+    policy::declared_caps(text) & cap.bit() != 0
 }
 
 /// An answer as `consents` writes it.
@@ -102,22 +125,64 @@ impl Runtime {
         // own /apps/NAME/libexec): the bundle is one app with one manifest.
         // Anything else under that name (a file written over a bundle path,
         // another app's copy) keeps the minimal profile.
-        match self.store.entries.iter().find(|e| e.name == app.owner && !e.package) {
+        match self.store.entry_for_owner(&app.owner) {
             Some(e) if app.path == own || (e.bundle && self.fs.bundle_file(&app.path).is_some()) => Profile::parse(&e.manifest, Origin::Installed),
             _ => Profile::minimal(Origin::Other),
         }
     }
 
+    /// Refuses the app at `path` (/apps/NAME or a file of it) when its
+    /// manifest asks for a higher API level ("min-api:") than this system
+    /// has: such an app is not started (`launch`), so it never runs against
+    /// calls and devices that are not there. The manifest is the one
+    /// installed with the app, else the image's.
+    pub fn fits_api_level(&self, path: &str) -> Result<(), String> {
+        let Some(name) = path.strip_prefix("/apps/").and_then(|rest| rest.split('/').next()) else { return Ok(()) };
+        let text = match self.store.entry_for_owner(name) {
+            Some(e) => e.manifest.as_str(),
+            None => policy::image_manifest(self.book.table, name).unwrap_or(""),
+        };
+        match super::sysui::manifest_min_api(text) {
+            need if need > super::abi::API_LEVEL => Err(alloc::format!("{} needs API level {}; this system has {}", path, need, super::abi::API_LEVEL)),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn auto_internet(&mut self, i: usize, choice: Option<&str>) -> String {
+        if !self.apps[i].as_ref().is_some_and(|a| a.path == "/apps/settings") || !self.holds(i, Cap::System) {
+            return String::from("error not allowed\n");
+        }
+        match choice {
+            None => String::from(if self.book.ask_internet { "off\n" } else { "on\n" }),
+            Some(value @ ("on" | "off")) if self.fs.replace(INTERNET_PREF, value.as_bytes(), 0) => {
+                self.book.ask_internet = value == "off";
+                String::from("ok\n")
+            }
+            _ => String::from("error\n"),
+        }
+    }
+
+    // The policy still checks the manifest and any explicit denial first.
+    // Only an unanswered network request is affected by the global default.
+    fn app_decision(&self, i: usize, owner: &str, cap: Cap) -> Decision {
+        let decision = policy::ask(&self.profile(i), &self.book.grants, owner, cap);
+        if cap == Cap::Net && decision == Decision::Ask && !self.book.ask_internet {
+            Decision::Allow
+        } else {
+            decision
+        }
+    }
+
     /// Does app `i` hold `cap` now, without asking anyone?
     pub fn holds(&self, i: usize, cap: Cap) -> bool {
-        self.apps[i].as_ref().is_some_and(|a| policy::ask(&self.profile(i), &self.book.grants, &a.owner, cap) == Decision::Allow)
+        self.apps[i].as_ref().is_some_and(|a| self.app_decision(i, &a.owner, cap) == Decision::Allow)
     }
 
     /// May app `i` use `cap`? Asks the user (the trusted UI) when only the
     /// user can say; anything but a plain yes is a no.
     pub fn may(&mut self, i: usize, cap: Cap) -> bool {
         let Some((pid, owner)) = self.apps[i].as_ref().map(|a| (a.pid, a.owner.clone())) else { return false };
-        let d = match policy::ask(&self.profile(i), &self.book.grants, &owner, cap) {
+        let d = match self.app_decision(i, &owner, cap) {
             // An Allow from the prompt is always the user's, and is kept. A
             // Deny may only mean "not now" (the app is not in front, the
             // phone is locked): the prompt keeps a user's no with
@@ -142,23 +207,51 @@ impl Runtime {
     }
 
     /// May app `i` reach `path` (as the resolver returned it)? Err is the
-    /// errno to answer with.
-    pub fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    /// errno to answer with. Asked through `see`, `change`, `see_open`,
+    /// `holds_path` and `visible` below, and by nothing outside this file.
+    fn path_allowed(&self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         let Some(app) = self.apps[i].as_ref() else { return Err(policy::EACCES) };
         // Only /data's shared files, /tmp's reserved names and the staging file depend on the manifest.
         let needs = path.starts_with("/data/") || path.starts_with("/tmp/.") || path == policy::STAGED;
         let profile = if needs { self.profile(i) } else { Profile::minimal(Origin::Other) };
-        policy::path_rule(&app.owner, &profile, path, write)
+        // The Sentinel's answer, by way of the list of channels (channels.rs).
+        super::channels::file(policy::path_rule(&app.owner, &profile, path, write)).map(|_| ())
     }
 
     /// open(): the path by the namespace, a device node by its capability.
-    pub fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
+    fn open_allowed(&mut self, i: usize, path: &str, write: bool) -> Result<(), i32> {
         self.path_allowed(i, path, write)?;
         match policy::device_cap(path) {
             Err(()) => Err(policy::ENOENT),
             Ok(Some(cap)) if !self.may(i, cap) => Err(policy::EACCES),
             _ => Ok(()),
         }
+    }
+
+    /// `path` to read, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn see<'a>(&self, i: usize, path: &'a str) -> Result<Seen<'a>, i32> {
+        self.path_allowed(i, path, false).map(|()| Seen::checked(path))
+    }
+
+    /// `path` to change, if app `i` may (`path_allowed`, asked once).
+    #[inline]
+    pub fn change<'a>(&self, i: usize, path: &'a str) -> Result<Writ<'a>, i32> {
+        self.path_allowed(i, path, true).map(|()| Writ::checked(path))
+    }
+
+    /// `path` to open, if app `i` may (`open_allowed`), and to change as
+    /// well when it was asked about for writing.
+    #[inline]
+    pub fn see_open<'a>(&mut self, i: usize, path: &'a str, write: bool) -> Result<(Seen<'a>, Option<Writ<'a>>), i32> {
+        self.open_allowed(i, path, write).map(|()| (Seen::checked(path), write.then(|| Writ::checked(path))))
+    }
+
+    /// Does the policy give app `i` the name `path`? For a /dev/violet/sys
+    /// command that stands on one of /tmp's reserved names: a question
+    /// about the app, with no file of its own read or changed after it.
+    pub fn holds_path(&self, i: usize, path: &str, write: bool) -> bool {
+        self.path_allowed(i, path, write).is_ok()
     }
 
     /// A directory's entries as app `i` may see them (getdents).
@@ -169,10 +262,16 @@ impl Runtime {
         entries.into_iter().filter(|(n, _)| self.path_allowed(i, &alloc::format!("{}/{}", dir, n), false).is_ok()).collect()
     }
 
-    /// A /dev/violet/sys command app `i` may not give, answered.
-    pub fn sys_refused(&mut self, i: usize, line: &str) -> Option<String> {
-        let cap = policy::sys_cap(line)?;
-        (!self.may(i, cap)).then(|| alloc::format!("error not allowed (needs {})\n", cap.name()))
+    /// A /dev/violet/sys command app `i` may not give, answered (Err). Ok says whether the command needs `system`
+    /// and the app holds it: sysui.rs `may` goes by that for the commands the Sentinel keeps for `system`, so the
+    /// Sentinel is asked once.
+    pub fn sys_refused(&mut self, i: usize, cmd: &super::sysui::Command) -> Result<bool, String> {
+        let Some(cap) = policy::sys_cap_of(cmd.verb, cmd.arg) else { return Ok(false) };
+        // Whoever may join a network (Settings) may see which there are, without the location.
+        if cap == Cap::Location && cmd.verb == "wifi" && self.holds(i, Cap::WifiAdmin) {
+            return Ok(false);
+        }
+        if self.may(i, cap) { Ok(cap == Cap::System) } else { Err(alloc::format!("error not allowed (needs {})\n", cap.name())) }
     }
 
     /// The user answered a consent prompt for app `owner` (the trusted UI
@@ -190,7 +289,7 @@ impl Runtime {
     /// anything else is the policy's answer as it stands.
     pub fn consent_verb(&mut self, i: usize, cap: Cap) -> Decision {
         let Some((pid, owner)) = self.apps[i].as_ref().map(|a| (a.pid, a.owner.clone())) else { return Decision::Deny };
-        match policy::ask(&self.profile(i), &self.book.grants, &owner, cap) {
+        match self.app_decision(i, &owner, cap) {
             Decision::Ask => consent(pid, &owner, cap),
             d => d,
         }
@@ -199,7 +298,7 @@ impl Runtime {
     /// The manifest app `name` runs under when it is started as /apps/NAME: the installed
     /// one's, else the image's.
     fn named_profile(&self, name: &str) -> Option<Profile> {
-        if let Some(e) = self.store.entries.iter().find(|e| e.name == name && !e.package) {
+        if let Some(e) = self.store.entry_for_owner(name) {
             return Some(Profile::parse(&e.manifest, Origin::Installed));
         }
         policy::image_manifest(self.book.table, name).map(|m| Profile::parse(m, Origin::Image))
@@ -207,7 +306,7 @@ impl Runtime {
 
     /// The powers of app `name` that only the person grants (the system's prompt asks for
     /// each: trusted.rs `cap_words`), each with the answer that stands: an installed app's
-    /// every consent power its manifest declares, a built-in app's position.
+    /// every consent power its manifest declares, a built-in app's sensitive capabilities.
     fn answers(&self, name: &str) -> Vec<(Cap, Decision)> {
         let Some(p) = self.named_profile(name) else { return Vec::new() };
         policy::CAPS
@@ -216,7 +315,7 @@ impl Runtime {
             .filter(|c| c.bit() & policy::CONSENT != 0 && declares(p.text(), *c))
             .filter(|c| match p.origin {
                 Origin::Installed => true,
-                Origin::Image => matches!(*c, Cap::Location | Cap::UsbSerial),
+                Origin::Image => policy::wire::image_consent(*c, declares(p.text(), Cap::Location)),
                 Origin::Other => false,
             })
             .map(|c| (c, policy::ask(&p, &self.book.grants, name, c)))
@@ -310,12 +409,103 @@ impl Runtime {
     /// none of its answers and none of its /data.
     pub fn forget_app(&mut self, name: &str) {
         self.forget_consent(name);
+        self.wipe(name);
+    }
+    fn wipe(&mut self, name: &str) {
+        self.wipe_data(name);
+        self.diary_forget(name);
+    }
+    fn wipe_data(&mut self, name: &str) {
         for (n, dir) in self.fs.list("/data") {
             if policy::owns_data(name, &n) {
                 self.remove_tree(&alloc::format!("/data/{}", n), dir);
             }
         }
     }
+
+    /// How much app `name` keeps in its files, in bytes ("storage NAME"). None:
+    /// they are more than are counted while everything else on the phone waits.
+    pub fn keeps(&self, name: &str) -> Option<u64> {
+        let under = |dir: &str, own: &dyn Fn(&str) -> bool| -> Vec<(String, bool)> {
+            self.fs.list(dir).into_iter().filter(|(n, _)| own(n)).map(|(n, d)| (alloc::format!("{}/{}", dir, n), d)).collect()
+        };
+        let mut work = under("/data", &|n| policy::owns_data(name, n));
+        let (mut bytes, mut left) = (0, COUNTED);
+        while let Some((path, dir)) = work.pop() {
+            left = left.checked_sub(1)?;
+            if dir {
+                work.extend(under(&path, &|_| true));
+            } else {
+                bytes += self.fs.stat(&path).map_or(0, |s| s.size as u64);
+            }
+        }
+        Some(bytes)
+    }
+    /// What app `name` keeps goes, and it stays with what it was allowed
+    /// ("install-app .clear NAME"). Whoever asks for that has closed it first:
+    /// an app that is open would write all of it again.
+    pub fn clear_data(&mut self, name: &str) -> bool {
+        self.wipe_data(name);
+        super::data::sync(&mut self.fs)
+    }
+
+    /// App `name` was installed, replaced or uninstalled (`wipe`: its data
+    /// goes too): whatever has that name next starts with none of the answers
+    /// given to it. An app of that name that was deleted and might have come
+    /// back does not any more, and what it left is not the new one's.
+    pub fn settle_app(&mut self, name: &str, wipe: bool) {
+        if self.book.removed.as_ref().is_some_and(|r| r.name == name) {
+            self.drop_removed();
+        }
+        if wipe { self.forget_app(name) } else { self.forget_consent(name) }
+    }
+
+    // ---- an app that was deleted and may come back (`uninstall NAME undo`) ----
+
+    /// App `name` is about to be deleted: for COMES_BACK_NS its program keeps
+    /// its place on the disk and its data stays. What was deleted before it
+    /// goes now. False: it cannot come back, or that could not be noted.
+    pub fn note_removed(&mut self, name: &str, now: u64) -> bool {
+        self.drop_removed();
+        let Some(generation) = self.store.keep(name) else { return false };
+        let note = alloc::format!("{} {}\n", name, generation);
+        if !self.fs.replace(REMOVED, note.as_bytes(), 0) || !super::data::sync(&mut self.fs) {
+            self.unnote_removed();
+            return false;
+        }
+        self.book.removed = Some(Removed { name: String::from(name), generation, until: now + COMES_BACK_NS });
+        true
+    }
+    /// It is there again, or it never went: its data is its own.
+    pub fn unnote_removed(&mut self) {
+        self.store.let_go();
+        self.book.removed = None;
+        let _ = self.fs.unlink(REMOVED, false);
+    }
+    /// It does not come back: its data goes, unless the directory still has
+    /// it (the power went before it was written without it).
+    fn drop_removed(&mut self) {
+        let Some(r) = self.book.removed.take() else { return };
+        self.store.let_go();
+        match self.store.went(&r.name, r.generation) {
+            // (nobody can say: at the next start)
+            None => return,
+            Some(true) => self.wipe(&r.name),
+            Some(false) => {}
+        }
+        let _ = self.fs.unlink(REMOVED, false);
+    }
+    /// Its time is over (looked at once a second).
+    pub fn removed_tick(&mut self, now: u64) {
+        if self.book.removed.as_ref().is_some_and(|r| now >= r.until) {
+            self.drop_removed();
+        }
+    }
+    /// May app `name` still be taken back?
+    pub fn comes_back(&self, name: &str, now: u64) -> bool {
+        self.book.removed.as_ref().is_some_and(|r| r.name == name && now < r.until)
+    }
+
     /// Protected removal must establish durable account erasure before the
     /// APPSTORE provenance record can be removed. A bridge failure leaves the
     /// old release guard in force and removal may be retried.

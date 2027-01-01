@@ -32,6 +32,7 @@ pub struct Inputs {
     pub up: bool,
     pub down: bool,
     pub headphones: bool,
+    pub headset_mic: bool,
 }
 const POWER_SLOT: u32 = 6;
 const LIFE_SLOT: u32 = 7;
@@ -1089,7 +1090,7 @@ pub fn inputs() -> Inputs {
                 accdet_poll();
             }
         }
-        Inputs { up: LAST.1, down: LAST.2, headphones: JACK_OK && PLUGGED }
+        Inputs { up: LAST.1, down: LAST.2, headphones: JACK_OK && PLUGGED, headset_mic: false }
     }
 }
 pub fn set_volume(_level: u32, _headphones: bool) {}
@@ -1171,6 +1172,23 @@ pub fn write(frames: &[[i16; 2]]) {
         }
     }
 }
+/// What is queued and not heard yet, as `to` has it of a sample and of how many frames from now it is heard.
+pub fn fade(to: fn(i16, i32) -> i16) {
+    unsafe {
+        if OUTPUT == 0 {
+            return;
+        }
+        let queued = buffered().min(LEAD_FRAMES);
+        // (the DMA has read a few frames ahead of its pointer)
+        for at in 8..queued {
+            let i = (WR + RING_FRAMES - queued + at) % RING_FRAMES;
+            let sample = (SRAM + i as usize * 4) as *mut u32;
+            let old = sample.read_volatile();
+            let (l, r) = (to(old as i16, at as i32), to((old >> 16) as i16, at as i32));
+            sample.write_volatile(u32::from(l as u16) | u32::from(r as u16) << 16);
+        }
+    }
+}
 /// Fill with silence until a whole ring of it has gone out, so no stale samples replay.
 pub fn drained() -> bool {
     unsafe {
@@ -1187,7 +1205,8 @@ pub fn drained() -> bool {
     }
 }
 /// Power the microphone and start the capture DMA. Samples arrive at MIC_RATE.
-pub fn mic_start() -> bool {
+pub fn mic_start(headset: bool) -> bool {
+    if headset { return false; }
     unsafe {
         if !CLOCKS || !PMIC_KEYS || !MIC_PINS || CAPTURING {
             return CAPTURING;

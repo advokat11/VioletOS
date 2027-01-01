@@ -1,6 +1,6 @@
 //! The Open Runtime's requests to Storage that are not /data's files: the
-//! volume key at boot, the eMMC facts for the log, and the installed apps'
-//! extent (appstore.rs `Medium`: its sectors and its directory's tag). The
+//! volume key at boot, the eMMC facts for the log, how much of it is free,
+//! and the installed apps' extent (appstore.rs `Medium`: its sectors and its directory's tag). The
 //! module that includes this one (data.rs on AArch32, which reaches Storage
 //! through Runtime and the window itself; datalink.rs on AArch64, which asks
 //! the file bridge to) names `Storage` (a writeback `Port`), `app_call`
@@ -95,7 +95,7 @@ fn info(k: &KeyInfo) -> super::super::sysui::Info {
         writeback::proto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb }
+    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb, screen: k.screen, finger: k.finger }
 }
 fn closed() -> super::super::sysui::Info {
     super::super::sysui::Info { state: super::super::sysui::State::Closed, ..Default::default() }
@@ -121,7 +121,6 @@ fn key_call(op: u32, data: &[u8]) -> Option<super::super::sysui::Info> {
             match k.seal {
                 1 => log!("/data: metadata checked against the integrity record"),
                 2 => log!("/data: integrity record made (none was there)"),
-                3 => log!("/data: integrity record made again: a build without integrity wrote /data since"),
                 _ => {}
             }
             Some(info(&k))
@@ -172,6 +171,13 @@ fn log_card() {
     rate_line(c);
 }
 
+/// /data whole and what of it is free, in bytes (writeback.rs `volume_room`); None
+/// while there is no volume or it is closed. Settings' Storage shows it.
+#[cfg(not(small_catalog))]
+pub fn room() -> Option<(u64, u64)> {
+    writeback::volume_room(&mut Storage(0))
+}
+
 /// What the eMMC driver's multi-block runs moved since start and how fast
 /// (DISK_INFO's second 16 bytes), when it changed since the last line: the
 /// loop asks every stats period while the write-back is idle.
@@ -210,20 +216,4 @@ fn wipe(b: &mut [u8]) {
     for x in b.iter_mut() {
         unsafe { core::ptr::write_volatile(x, 0) };
     }
-}
-
-
-// Narrow credential calls use the existing Storage lane. They never pass a
-// file path or a user-selected identity, and the response window is wiped.
-#[cfg(target_os = "none")]
-pub fn credential_call(op:u32, epoch:u32, payload:&[u8], expected:usize)->Option<(u32,Vec<u8>)> {
-    let mut port=Storage(0);
-    let answer=port.call(&Req{op,epoch,..Req::default()},b"",payload);
-    let bytes=port.data();
-    let result=if answer.status==0 && answer.epoch!=0 && (epoch==0||answer.epoch==epoch)
-        && answer.value==0 && !answer.more && bytes.len()==expected {
-        Some((answer.epoch,Vec::from(bytes)))
-    } else { None };
-    super::wipe_credential_window();
-    result
 }

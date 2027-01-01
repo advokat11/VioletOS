@@ -10,6 +10,8 @@ extern const uint8_t rfs_fsg_blob[], rfs_fsg_blob_end[];
 extern const uint8_t wlan_dsp_blob[], wlan_dsp_blob_end[];
 extern const uint8_t wlan_board_blob[], wlan_board_blob_end[];
 extern const uint8_t wlan_regdb_blob[], wlan_regdb_blob_end[];
+extern const uint8_t bt_pack_blob[], bt_pack_blob_end[];
+#include "bt_address.h"
 
 static volatile uint32_t *word(unsigned long address)
 {
@@ -301,6 +303,24 @@ static int boot_seed(uint8_t *fdt, volatile uint8_t *out)
     return 0;
 }
 
+static void bt_publish_address(const uint8_t *fdt, Logger log_value)
+{
+    volatile uint8_t *to = (void *)(uintptr_t)FG_BT_ADDRESS;
+    uint8_t address[6];
+    int found = 0;
+    for (unsigned j = 0; j < 16u; ++j) to[j] = 0;
+    if ((uintptr_t)fdt >= 0x40000000ul && (uintptr_t)fdt < 0xc0000000ul && be32(fdt) == 0xd00dfeedu) {
+        unsigned size = be32(fdt + 4), structure = be32(fdt + 8), bytes = be32(fdt + 36);
+        if (size <= 4u * 1024u * 1024u && structure <= size && bytes <= size - structure)
+            found = bt_find_address(fdt + structure, bytes, address);
+    }
+    if (found) {
+        for (unsigned j = 0; j < 4u; ++j) to[j] = (uint8_t)"BTA1"[j];
+        for (unsigned j = 0; j < 6u; ++j) to[4u + j] = address[j];
+    }
+    log_value("bt: address given ", (unsigned long)found);
+}
+
 int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
 {
     volatile struct FgWlanHandoff *state = (void *)(uintptr_t)FG_WLAN_HANDOFF;
@@ -316,15 +336,25 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
     for (unsigned k = 0; k < 3u; ++k) {
         unsigned idx = embedded_indices[k];
         unsigned long size = (unsigned long)(emb_ends[k] - emb_starts[k]);
-        if (!size || size > FG_WLAN_FW_BYTES - used) return 0;
+        if (!size || size > FG_WLAN_FW_FILES - used) return 0;
         volatile uint8_t *to = (void *)(uintptr_t)(FG_WLAN_FIRMWARE + used);
         for (unsigned j = 0; j < size; ++j) to[j] = emb_starts[k][j];
         state->blobs[idx].offset = used;
         state->blobs[idx].size = (uint32_t)size;
         used += (unsigned)size;
     }
+    {
+        /* The Bluetooth controller's files; an image without them leaves no
+           header, and Radio then says which chip it found and stops there. */
+        unsigned long size = (unsigned long)(bt_pack_blob_end - bt_pack_blob);
+        volatile uint8_t *to = (void *)(uintptr_t)FG_BT_PACK;
+        if (size > FG_BT_PACK_BYTES - 16u) return 0;
+        for (unsigned j = 0; j < 8u; ++j) to[j] = 0;
+        for (unsigned long j = 0; j < size; ++j) to[j] = bt_pack_blob[j];
+        bt_publish_address(fdt, log_value);
+    }
     used = (used + 15u) & ~15u;
-    if (used > FG_WLAN_FW_BYTES) return 0;
+    if (used > FG_WLAN_FW_FILES) return 0;
 #ifdef FOGONA_UFS_FIRMWARE
     /* Leave remaining FG_WLAN_FIRMWARE tail reserved for UFS-loaded wlanmdsp.mbn. */
     state->blobs[FG_WLAN_DSP].offset = used;
@@ -336,7 +366,7 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
         if (!raw_len ||
             fg_lz4_decompress_stream(wlan_dsp_blob, raw_len,
                                      (uint8_t *)(uintptr_t)(FG_WLAN_FIRMWARE + used),
-                                     FG_WLAN_FW_BYTES - used, &decoded) != 0 ||
+                                     FG_WLAN_FW_FILES - used, &decoded) != 0 ||
             decoded == 0u) {
             return 0;
         }
@@ -347,7 +377,7 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
 #else
     {
         unsigned long size = (unsigned long)(wlan_dsp_blob_end - wlan_dsp_blob);
-        if (!size || size > FG_WLAN_FW_BYTES - used) return 0;
+        if (!size || size > FG_WLAN_FW_FILES - used) return 0;
         volatile uint8_t *to = (void *)(uintptr_t)(FG_WLAN_FIRMWARE + used);
         for (unsigned j = 0; j < size; ++j) to[j] = wlan_dsp_blob[j];
         state->blobs[FG_WLAN_DSP].offset = used;
@@ -509,7 +539,16 @@ void fg_codec_identify(void (*log_value)(const char *, unsigned long))
     codec_bus(0x0a730000, 0x0a740000, 0x0a7ec100, log_value);
     volatile struct FgWlanHandoff *h = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     h->codec_ready = codec_detector(); /* bit 0: onboard microphone */
-    if (h->codec_ready && codec_rx_ports()) h->codec_ready |= 2; /* wired route */
+    if (h->codec_ready && codec_rx_ports()) {
+        h->codec_ready |= 2; /* wired route */
+        /* Only the loader maps VA. Read its core ID here, since Bolero 2.2
+         * (02 0e 20) does not use the 2.1 divider for SWR_MIC5. */
+        if ((*word(0x0a7300c0) & 0xff) == 2 && (*word(0x0a7300c4) & 0xff) == 0x0e &&
+            (*word(0x0a7300c8) & 0xff) != 0x20) {
+            codec_update(0x0a730094, 0x80, 0);
+            h->codec_ready |= FG_CODEC_SMIC5_DIV4;
+        }
+    }
     log_value("codec: detector initialized ", h->codec_ready);
     disarm_ap_watchdog();
 }

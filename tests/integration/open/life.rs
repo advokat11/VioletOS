@@ -16,7 +16,8 @@ impl Runtime {
     }
     fn own_facts(&self, i: usize, app: &App) -> lifecycle::Facts {
         let reason = app.path == INSTALLER || app.reason;
-        lifecycle::Facts { front: self.foreground == Some(i), home: self.home == Some(i), reason, shield: false, left_ns: app.used_ns }
+        let front = lifecycle::in_front(self.foreground == Some(i), super::trusted_ui::with(|s| s.asleep));
+        lifecycle::Facts { front, home: self.home == Some(i), reason, shield: false, left_ns: app.used_ns }
     }
     pub fn life_facts(&self, i: usize, app: &App) -> lifecycle::Facts {
         let own = self.own_facts(i, app);
@@ -68,7 +69,7 @@ impl Runtime {
     }
     pub fn lifecycle_tick(&mut self) {
         let now = clock::now_ns();
-        if let Some(f) = self.foreground {
+        if let Some(f) = self.foreground.filter(|_| lifecycle::in_front(true, super::trusted_ui::with(|s| s.asleep))) {
             if let Some(app) = self.apps[f].as_mut() {
                 app.life.state = State::Foreground;
             }
@@ -125,11 +126,38 @@ impl Runtime {
             }
         }
         self.foreground = next;
+        if next.is_none() || next == self.home {
+            self.places.home();
+        }
         if let Some(n)=next{let root=self.root(n);let family:Vec<usize>=(0..MAX_APPS).filter(|&n|self.apps[n].is_some()&&self.root(n)==root).collect();for n in family{super::gpu::resume_owner(n);}}
         if let Some(app) = next.and_then(|n| self.apps[n].as_mut()) {
             app.used_ns = now;
             app.life.state = State::Foreground;
         }
+    }
+    /// device.rs `way_of`: with the list of its signs that Home wrote (/tmp/.home-tiles), and whether the page it came out of is there still.
+    pub fn way_of(&self, i: usize) -> super::places::Way {
+        let app = self.apps[i].as_ref().unwrap();
+        let list = String::from_utf8_lossy(self.fs.contents("/tmp/.home-tiles").unwrap_or(&[])).into_owned();
+        let listed = super::app_motion::Tile::from_home(&list, |p| p == app.path);
+        let violet = app.path == super::places::VIOLET;
+        match self.places.way(app.pid, violet, listed) {
+            super::places::Way::Page { of, .. } if !self.apps.iter().flatten().any(|a| a.pid == of) => super::places::Places::default().way(app.pid, violet, listed),
+            way => way,
+        }
+    }
+    /// trusted_ui.rs `agent_pull` for EV_AGENT_OPEN, and power.rs `power_hold`: Violet comes out of the right side.
+    pub fn agent_from_the_side(&mut self) -> usize {
+        let n = match self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.path == super::INSTALLER)) {
+            Some(n) => n,
+            None => self.launch(super::INSTALLER, None).unwrap(),
+        };
+        if self.foreground != Some(n) {
+            self.set_foreground(Some(n));
+            let pid = self.apps[n].as_ref().unwrap().pid;
+            self.places.comes(pid, super::places::Place::Side);
+        }
+        n
     }
 
     /// mod.rs `launch` and `start`: the program's owner and identity
@@ -137,6 +165,7 @@ impl Runtime {
     /// (entropy.rs, vma.rs), and the shipped loader (procmgr.rs `load`). No
     /// app starts while the generator is unseeded.
     pub fn launch(&mut self, path: &str, caller: Option<usize>) -> Result<usize, String> {
+        self.fits_api_level(path)?;
         // An installed bundle's folder runs its entrypoint, and runs as it
         // (App::path: /proc/self/exe, musl's $ORIGIN); its files' bytes are
         // read from Storage (`Store::bundled` here).
@@ -205,6 +234,7 @@ impl Runtime {
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
             frame_color: None,
+            confined: false,
             gpu_has_frame: false,
         });
         self.gpu_started(slot, caller);

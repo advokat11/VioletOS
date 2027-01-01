@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod format;
 
 pub const MAX_CHUNK: usize = 64 << 10;
+pub const PROGRESS_RETRY: Duration = Duration::from_secs(2);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
@@ -71,11 +72,15 @@ pub trait Backend {
     fn abort(&mut self, spec: &Spec);
 }
 
+pub enum Finish { Committed, Pending }
+
 pub struct Transfer {
     pub spec: Spec,
     next: u32,
     touched: Instant,
+    reported: Instant,
     failed: bool,
+    review_started: Option<Instant>,
 }
 impl Transfer {
     pub fn new(spec: Spec, now: Instant) -> Self {
@@ -83,11 +88,32 @@ impl Transfer {
             spec,
             next: 0,
             touched: now,
+            reported: now,
             failed: false,
+            review_started: None,
         }
     }
     pub fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.touched) >= IDLE_TIMEOUT
+        match self.review_started {
+            // Match the trusted installer's review lifetime. Retries never extend it.
+            Some(start) => now.saturating_duration_since(start) >= Duration::from_secs(120),
+            None => now.saturating_duration_since(self.touched) >= IDLE_TIMEOUT,
+        }
+    }
+    pub fn reviewing(&self) -> bool {
+        self.review_started.is_some()
+    }
+    pub fn review_due(&self, now: Instant) -> bool {
+        self.reviewing() && now.saturating_duration_since(self.reported) >= Duration::from_secs(1)
+    }
+    /// Reannounce durable progress if the peer stopped sending. A progress
+    /// retry never extends the deadline, acknowledges new bytes or commits.
+    pub fn progress_retry(&mut self, now: Instant) -> Option<u32> {
+        if self.reviewing() || self.failed || self.expired(now) || now.saturating_duration_since(self.reported) < PROGRESS_RETRY {
+            return None;
+        }
+        self.reported = now;
+        Some(self.next)
     }
     pub fn push(
         &mut self,
@@ -118,6 +144,7 @@ impl Transfer {
             backend.push(&self.spec, offset, data)?;
             self.next = next;
             self.touched = now;
+            self.reported = now;
             Ok(next)
         })();
         if result.is_err() {
@@ -125,21 +152,43 @@ impl Transfer {
         }
         result
     }
+    /// Standalone installs have no Mac transfer loop to resume a pending review.
     pub fn finish(
         mut self,
         now: Instant,
         backend: &mut dyn Backend,
     ) -> Result<Spec, (Spec, String)> {
+        match self.try_finish(now, backend) {
+            Ok(Finish::Committed) => Ok(self.spec),
+            Ok(Finish::Pending) => {
+                self.abort(backend);
+                Err((self.spec, "install approval pending".into()))
+            }
+            Err(why) => Err((self.spec, why)),
+        }
+    }
+    pub fn try_finish(
+        &mut self,
+        now: Instant,
+        backend: &mut dyn Backend,
+    ) -> Result<Finish, String> {
         let result = if self.failed || self.expired(now) || self.next != self.spec.size {
             Err("bundle transfer is incomplete or expired".into())
         } else {
             backend.finish(&self.spec)
         };
         if let Err(why) = result {
+            if why == "install approval pending" {
+                // Runtime retained the verified upload. Only retry the same finish,
+                // never replay bytes or publish a receipt before Display approves.
+                self.review_started.get_or_insert(now);
+                self.reported = now;
+                return Ok(Finish::Pending);
+            }
             self.abort(backend);
-            return Err((self.spec, why));
+            return Err(why);
         }
-        Ok(self.spec)
+        Ok(Finish::Committed)
     }
     pub fn abort(&mut self, backend: &mut dyn Backend) {
         if !self.failed {
@@ -269,6 +318,30 @@ mod tests {
             assert_eq!(fake.aborts, 1);
         }
     }
+    #[test]
+    fn lost_ready_and_durable_ack_are_retried_without_extending_expiry() {
+        let (raw, spec) = fixture(4096);
+        let now = Instant::now();
+        let mut transfer = Transfer::new(spec, now);
+        let mut fake = Fake::default();
+        assert_eq!(transfer.progress_retry(now + PROGRESS_RETRY / 2), None);
+        // The initial ready packet was lost. Reannounce zero, without writing.
+        assert_eq!(transfer.progress_retry(now + PROGRESS_RETRY), Some(0));
+        assert_eq!(transfer.progress_retry(now + PROGRESS_RETRY), None);
+        let received_at = now + PROGRESS_RETRY;
+        transfer.push(0, &raw[..512], received_at, &mut fake).unwrap();
+        // The only durable progress ACK was also lost. Reannounce its prefix.
+        assert_eq!(transfer.progress_retry(received_at + PROGRESS_RETRY), Some(512));
+        assert_eq!(fake.bytes, raw[..512]);
+        assert!(fake.committed.is_empty());
+        for n in 2..30 { let _ = transfer.progress_retry(received_at + PROGRESS_RETRY * n); }
+        assert!(transfer.expired(received_at + IDLE_TIMEOUT));
+        assert_eq!(transfer.progress_retry(received_at + IDLE_TIMEOUT), None);
+        transfer.abort(&mut fake);
+        assert_eq!(transfer.progress_retry(received_at + IDLE_TIMEOUT), None);
+        assert_eq!(fake.aborts, 1);
+    }
+
     #[test]
     fn metadata_header_and_timeout_limits_are_existing_limits() {
         let (raw, spec) = fixture(4096);

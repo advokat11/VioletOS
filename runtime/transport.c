@@ -6,6 +6,13 @@
 #include "mcs.h"
 #include "timekeeper.h"
 #include "watch.h"
+#ifdef __SSP_STRONG__
+#include "stack_guard.h"
+#define NO_GUARD __attribute__((no_stack_protector))
+#else
+#define stack_guard_init(identity) ((void)0)
+#define NO_GUARD
+#endif
 seL4_IPCBuffer *__sel4_ipc_buffer;
 char __sel4_print_error;
 enum { WORDS = 14 };
@@ -34,8 +41,9 @@ __attribute__((weak)) void watch_note(unsigned kind, unsigned arg, unsigned deta
 static unsigned watch_detail(const unsigned *words) {
   return words[0] << 24 | (words[1] & 0xffff) << 8 | (words[2] & 0xff);
 }
-__attribute__((section(".entry"), noreturn)) void
+__attribute__((section(".entry"), noreturn)) NO_GUARD void
 process_entry(unsigned identity, unsigned timekeeper, unsigned watch) {
+  stack_guard_init(identity);
   seL4_SetIPCBuffer((void *)IPC_BUFFER);
   if (timekeeper) tk_on = timekeeper;
   watch_identity = identity;
@@ -156,8 +164,8 @@ void system_wake(unsigned reason) {
 // signal left from an earlier sleep only costs a pass of the loop. Without
 // the timekeeper (an older supervisor, a timer that does not fire), and
 // while Radio holds the CPU, it yields, as it always did.
-void delay_ms(unsigned ms) {
-  unsigned start = ticks(), span = ms * ticks_per_ms, gone;
+static void delay_ticks(unsigned span) {
+  unsigned start = ticks(), gone;
   while ((gone = ticks() - start) < span) {
     if (tk_on == TK_LIVE) {
       tk_arm(span - gone);
@@ -167,6 +175,9 @@ void delay_ms(unsigned ms) {
     }
   }
 }
+void delay_ms(unsigned ms) { delay_ticks(ms * ticks_per_ms); }
+// For what is there in a fraction of a millisecond (Storage's answers).
+void delay_us(unsigned us) { delay_ticks((unsigned)((unsigned long long)us * ticks_per_ms / 1000)); }
 
 /* Radio's WMT handshake polls the connectivity chip's UART, which has a small
    FIFO and no flow control: a thread that preempts Radio mid-exchange (the

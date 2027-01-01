@@ -21,6 +21,17 @@ const SLOT_PEAK_BASE: usize = 40;
 static mut PEAK: u32 = 0;
 static mut AMPS_ON: bool = false;
 static mut USED: usize = 0;
+/// The block the DSP plays, and since when as far as Audio has looked (it looks every millisecond while there is sound).
+static mut PLAYS: (u32, u32) = (0, 0);
+fn plays() -> u32 {
+    let tail = read(2);
+    unsafe {
+        if PLAYS.0 != tail {
+            PLAYS = (tail, ticks());
+        }
+    }
+    tail
+}
 fn read(i: usize) -> u32 {
     unsafe { CONTROL.add(i).read_volatile() }
 }
@@ -49,7 +60,11 @@ pub struct Inputs {
     pub up: bool,
     pub down: bool,
     pub headphones: bool,
+    pub headset_mic: bool,
 }
+// Radio sets this bit in the jack sample. Audio sets it in the same word
+// as the capture generation so a switch cannot race the source selection.
+const HEADSET_MIC: u32 = 1 << 31;
 pub fn init() -> u32 {
     if read(0) == 0x31414746 {
         let codec = read(16);
@@ -62,10 +77,13 @@ pub fn init() -> u32 {
 }
 pub fn inputs() -> Inputs {
     let keys = unsafe { (0x0902_0004 as *const u32).read_volatile() };
+    let jack = read(14);
+    let headphones = read(16) & 2 != 0 && jack & 0x110 == 0x100;
     Inputs {
         up: keys & 5 == 5,
         down: keys & 6 == 6,
-        headphones: read(16) & 2 != 0 && read(14) & 0x110 == 0x100,
+        headphones,
+        headset_mic: headphones && jack & HEADSET_MIC != 0,
     }
 }
 pub fn set_volume(level: u32, _: bool) { write_word(13, level); }
@@ -79,8 +97,37 @@ pub fn start(headphones: bool) -> bool {
     let enabled = init() != 0
         && read(3) == 0
         && route(headphones);
-    unsafe { AMPS_ON = enabled };
+    unsafe {
+        AMPS_ON = enabled;
+        PLAYS = (read(2), ticks());
+    }
     enabled
+}
+/// What is queued and not heard yet, as `to` has it of a sample and of how many frames from now it is heard. Where in its block
+/// the DSP is, is known by the time since that block began.
+pub fn fade(to: fn(i16, i32) -> i16) {
+    flush();
+    let (tail, head) = (plays(), read(1));
+    if head.wrapping_sub(tail) > SLOTS {
+        return;
+    }
+    barrier();
+    let mut at = -((unsafe { ticks().wrapping_sub(PLAYS.1) / (ticks_per_ms / 48).max(1) }).min(BLOCK as u32) as i32);
+    for block in 0..head.wrapping_sub(tail) {
+        let slot = (tail.wrapping_add(block) % SLOTS) as usize;
+        for i in 0..(read(SLOT_FRAMES_BASE + slot) as usize).min(BLOCK) {
+            if at >= 0 {
+                unsafe {
+                    let sample = PCM.add(slot * BLOCK + i);
+                    let old = sample.read_volatile();
+                    let (l, r) = (to(old as i16, at), to((old >> 16) as i16, at));
+                    sample.write_volatile(u32::from(l as u16) | u32::from(r as u16) << 16);
+                }
+            }
+            at += 1;
+        }
+    }
+    barrier();
 }
 pub fn stop() {
     unsafe {
@@ -94,7 +141,7 @@ pub fn stop() {
     Message::new(EXECUTE, AUDIO_SPEAKERS, 0).call(6);
 }
 pub fn writable() -> usize {
-    let tail=read(2);
+    let tail = plays();
     completed(tail);
     let queued = read(1).wrapping_sub(tail);
     barrier();
@@ -126,7 +173,7 @@ pub fn write(frames: &[[i16; 2]]) {
 }
 pub fn drained() -> bool {
     flush();
-    read(1) == read(2) || read(3) != 0
+    read(1) == plays() || read(3) != 0
 }
 pub fn publish(_: u32, _: u32, _: u32, _: u32) {}
 static mut MIC_GENERATION: u32 = 0;
@@ -176,19 +223,19 @@ fn observe_sample(sample: i16) {
         }
     }
 }
-pub fn mic_start() -> bool {
-    if read(16) == 0 { return false; }
+pub fn mic_start(headset: bool) -> bool {
+    if read(16) & 1 == 0 || (headset && !inputs().headset_mic) { return false; }
     unsafe {
         TONE_PHASE = [0; 4];
         TONE_SUM = [[0; 2]; 4];
         TONE_COUNT = 0;
-        MIC_GENERATION = MIC_GENERATION.wrapping_add(1).max(1);
+        MIC_GENERATION = (MIC_GENERATION.wrapping_add(1) & !HEADSET_MIC).max(1);
         MIC_OFFSET = 0;
         TRACK.reset(read(2));
         write_word(23, 0);
         write_word(19, read(18));
         barrier();
-        write_word(17, MIC_GENERATION);
+        write_word(17, MIC_GENERATION | if headset { HEADSET_MIC } else { 0 });
     }
     true
 }
@@ -198,6 +245,13 @@ pub fn mic_read(samples: &mut [i16]) -> usize {
     if tail == read(18) { return 0; }
     barrier();
     let slot = (tail % 2) as usize;
+    // An old DMA completion can race the queue reset in mic_start. Radio
+    // versions predating source selection leave the generation word zero.
+    let generation = read(66 + slot);
+    if generation != 0 && generation != read(17) {
+        write_word(19, tail.wrapping_add(1));
+        return 0;
+    }
     let size = read(20 + slot).min(1024) as usize;
     unsafe {
         let n = samples.len().min(size.saturating_sub(MIC_OFFSET));

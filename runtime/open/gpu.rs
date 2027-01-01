@@ -20,7 +20,7 @@ use super::syscall::{EACCES, EAGAIN, EBUSY, EFAULT, EINVAL, ENODEV, ENOMEM, ENOT
 use super::vma::Va;
 use super::Runtime;
 use alloc::vec::Vec;
-#[cfg(all(target_os = "none", not(small_catalog)))]
+#[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -60,6 +60,7 @@ pub trait Link {
 
 #[cfg(target_os = "none")]
 mod wire {
+    use super::super::services::{self, Service};
     use super::super::{scanout, sys};
     use super::{proto, Link};
 
@@ -68,17 +69,17 @@ mod wire {
     impl Link for Wire {
         fn lifetime_protocol(&self)->bool{cfg!(fogona_vulkan)}
         fn probe(&mut self) -> bool {
-            #[cfg(not(small_catalog))]
+            #[cfg(not(any(small_catalog, moto_board)))]
             {
                 sys::gpu_probe()
             }
-            #[cfg(small_catalog)]
+            #[cfg(any(small_catalog, moto_board))]
             {
                 false
             }
         }
         fn call(&mut self, m: crate::protocol::Message) -> crate::protocol::Message {
-            m.call(sys::SLOT_GPU)
+            services::call(Service::Gpu, m)
         }
         fn window(&mut self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(sys::GPU_WINDOW as *mut u8, proto::WINDOW_BYTES) }
@@ -298,17 +299,17 @@ fn ask(op: u32, key: u32, value: u32, arg: u32) -> crate::protocol::Message {
     with_link(|l| l.call(crate::protocol::Message::new(op, key, value).with_arg(arg)))
 }
 
-#[cfg(all(target_os = "none", not(small_catalog)))]
+#[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
 static PRESENT: AtomicBool = AtomicBool::new(false);
 
 /// Probe `SLOT_GPU` once at Open Runtime startup. Returns true only when the
 /// optional GPU service (component 30) is wired and reports an active GPU.
 pub fn probe() -> bool {
-    #[cfg(small_catalog)]
+    #[cfg(any(small_catalog, moto_board))]
     {
         false
     }
-    #[cfg(not(small_catalog))]
+    #[cfg(not(any(small_catalog, moto_board)))]
     {
         let ok = with_link(|l| {
             if !l.probe() {
@@ -332,15 +333,15 @@ pub fn probe() -> bool {
 
 #[inline(always)]
 pub fn present() -> bool {
-    #[cfg(small_catalog)]
+    #[cfg(any(small_catalog, moto_board))]
     {
         false
     }
-    #[cfg(all(target_os = "none", not(small_catalog)))]
+    #[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
     {
         PRESENT.load(Ordering::Relaxed)
     }
-    #[cfg(all(not(target_os = "none"), not(small_catalog)))]
+    #[cfg(all(not(target_os = "none"), not(any(small_catalog, moto_board))))]
     {
         host::get_present()
     }
@@ -361,14 +362,14 @@ fn take_client_id(next: &AtomicU32) -> Option<u32> {
 }
 
 fn alloc_client_id() -> Option<u32> {
-    #[cfg(all(target_os = "none", not(small_catalog)))]
+    #[cfg(all(target_os = "none", not(any(small_catalog, moto_board))))]
     {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         take_client_id(&NEXT)
     }
-    #[cfg(all(target_os = "none", small_catalog))]
+    #[cfg(all(target_os = "none", any(small_catalog, moto_board)))]
     {
-        // The small catalog has no GPU service and never opens this device.
+        // No GPU service here (the 32-bit QEMU image, the Moto G Pure): nothing opens this device.
         None
     }
     #[cfg(not(target_os = "none"))]
@@ -563,7 +564,7 @@ pub fn lane_busy() -> bool {
     #[cfg(not(fogona_vulkan))]
     false
 }
-/// Whether Home's motion must wait for the draw on the GPU; it is then next.
+/// Whether a motion that is composed by the GPU must wait for the draw on it; it is then next. (Applications open and close without the GPU: moving.rs.)
 pub fn motion_waits() -> bool {
     #[cfg(fogona_vulkan)]
     if lane_busy() {
@@ -1372,12 +1373,11 @@ impl GpuClient {
         }
         if with_ownership(|r|r.phase(self.client_id))==Some(ownership::Phase::Paused){return Answer::Done(0);}
         // Drop off-screen presents cleanly (matching /dev/violet/screen present()).
-        // Also drop while Home's swipe moves the app away so a 3D app cannot
-        // draw over the closing gesture; finish a waiting GPU-only opening motion
-        // once it reaches full size (`p >= 1.0`).
-        // While a shell motion is active (`!rt.app_shown() && rt.shell_moving()`),
-        // pace the caller on `Wait::Vsync` instead of returning 0 unthrottled so
-        // active 3D apps don't spin submitting frames and starving `SLOT_GPU`.
+        // (nor while a movement of Home's draws, or the top edge over another: a 3D application that drew every
+        // frame over them could not be closed. Its first frame ends an opening that waits for it)
+        // While such a movement goes on (`!rt.app_shown() && rt.shell_moving()`) the caller is
+        // paced on `Wait::Vsync` instead of returning 0 unthrottled, so active 3D apps don't spin
+        // submitting frames and starving `SLOT_GPU`.
         if !rt.gpu_present_ready(i) {
             if !rt.app_shown() && rt.shell_moving() {
                 return Answer::Vsync {
@@ -1387,9 +1387,10 @@ impl GpuClient {
             }
             return Answer::Done(0);
         }
-        // All of a picture that could have gone straight there, at its place.
+        // All of a picture that could have gone straight there, at its place. (Under the top edge or the
+        // night light none can: those are laid over it on the surface, and never twice over one pixel.)
         #[cfg(fogona_vulkan)]
-        let here = self.direct_top(target) == Some(y_req) && y_req + h == LINES;
+        let here = rt.gpu_direct_ready(i) && self.direct_top(target) == Some(y_req) && y_req + h == LINES;
         #[cfg(fogona_vulkan)]
         {
             if let Some(p) = self.picture_of(target) {
