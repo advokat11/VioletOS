@@ -40,6 +40,7 @@ enum {
   WAFFLE_MPSS_DIAG_RADIO_VA = 0x0c02b000u,
   WAFFLE_MPSS_IPCC_RADIO_VA = 0x0c02c000u,
   WAFFLE_MPSS_SMEM_RADIO_VA = 0x0cc00000u,
+  WAFFLE_MPSS_EFS_RADIO_VA = 0x11000000u,
   WAFFLE_MPSS_DIAG_USB_VA = 0x49192000u,
   WAFFLE_BEAM_OPEN_VA = 0x09804000u,
 };
@@ -244,6 +245,13 @@ static inline void waffle_mpss_init(void) {
                                   base_va + ((seL4_Word)k << d.piece_bits),
                                   seL4_AllRights, seL4_ARM_ExecuteNever));
         }
+      } else if (d.pa >= 0xb9000000u && d.pa < 0xba000000u) {
+        seL4_Word va = WAFFLE_MPSS_EFS_RADIO_VA + (d.pa - 0xb9000000u);
+        seL4_CPtr copy = next_slot++;
+        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+        check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, va, seL4_AllRights,
+                                seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
       }
     }
   }

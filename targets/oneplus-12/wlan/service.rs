@@ -1349,6 +1349,59 @@ impl Radio {
                 reply.put_text(&uuid);
                 reply
             }
+            (GET, LOCATION_FIX) => {
+                let mut fix = Message::result(0);
+                let mut coords = [0u8; 16];
+                let now_ms = unsafe { radio_monotonic_ms() };
+                match mpss::location_query(m.value, &mut coords, now_ms) {
+                    1 => {
+                        fix.value = 1;
+                        fix.data[0..16].copy_from_slice(&coords);
+                        fix
+                    }
+                    0 => fix,
+                    _ => Message::error(OFFLINE),
+                }
+            }
+            (GET, CELLULAR) => {
+                if !mpss::modem_available() {
+                    return Message::error(OFFLINE);
+                }
+                let st = mpss::cell_status();
+                match m.value {
+                    0 => {
+                        let flags = u32::from(st.sim_state & 0xf)
+                            | (u32::from(st.signal_bars.min(4)) << 4)
+                            | CELL_FLAG_AVAILABLE
+                            | CELL_FLAG_PROBE_ONLY
+                            | if st.nas_registered == 1 { CELL_FLAG_NAS_REG } else { 0 }
+                            | if st.ps_attached != 0 { CELL_FLAG_PS } else { 0 }
+                            | (u32::from(st.rat & 0xf) << 22)
+                            | if st.roaming != 0 { 1 << 26 } else { 0 }
+                            | if st.sim_state != 0 { 1 << 27 } else { 0 }
+                            | if st.card_known { CELL_FLAG_SIM_KNOWN } else { 0 };
+                        let mut r = Message::result(flags);
+                        r.arg = u32::from(st.rsrp_dbm as u16);
+                        r.data[0..3].copy_from_slice(&st.mcc[0..3]);
+                        r.data[3] = st.mnc_len;
+                        r.data[4..7].copy_from_slice(&st.mnc[0..3]);
+                        r.data[7] = st.nas_registered;
+                        r.data[8..32].copy_from_slice(&st.operator_name[0..24]);
+                        r.tail[4..6].copy_from_slice(&st.rssi_dbm.to_le_bytes());
+                        r
+                    }
+                    1 => Message::result(u32::from(st.dms_mode) | (u32::from(st.pin_retries as u8) << 8)),
+                    2 => {
+                        let v = u32::from(st.iccid_valid)
+                            | (u32::from(st.imei_valid) << 2)
+                            | (u32::from(st.sim_state) << 8);
+                        let mut r = Message::result(v);
+                        r.data[0..24].copy_from_slice(&st.iccid);
+                        r
+                    }
+                    _ => Message::result(0),
+                }
+            }
             _ => Message::error(OFFLINE),
         }
     }
@@ -1430,8 +1483,8 @@ pub fn run() -> ! {
     let mut m = Message::default();
     loop {
         let bt_moved = bt_hci::service();
-        let mpss_moved = mpss::poll();
         let now_ms = unsafe { radio_monotonic_ms() };
+        let mpss_moved = mpss::poll(now_ms);
         driver_poll();
         if state.connected != 0 {
             if driver_link_status() == 1 {

@@ -1496,16 +1496,29 @@ mod hw {
         }
 
         if let (Some(mb), Some(bpb)) = (modem_b, adsp_bpb) {
-            host.lun = 4;
-            let mut adsp_reader = UfsPartReader {
-                host: &mut host,
-                part_base_bytes: mb.first_lba * BLOCK as u64,
-                cached_lba: 0,
-                cache_valid: false,
-                cache: [0u8; BLOCK],
-            };
-            adsp_pas_boot(&mut adsp_reader, &bpb);
-            mpss_pas_boot(&mut adsp_reader, &bpb);
+            {
+                host.lun = 4;
+                let mut adsp_reader = UfsPartReader {
+                    host: &mut host,
+                    part_base_bytes: mb.first_lba * BLOCK as u64,
+                    cached_lba: 0,
+                    cache_valid: false,
+                    cache: [0u8; BLOCK],
+                };
+                adsp_pas_boot(&mut adsp_reader, &bpb);
+            }
+            let efs_info = stage_mpss_efs_ro(&mut host);
+            {
+                host.lun = 4;
+                let mut mpss_reader = UfsPartReader {
+                    host: &mut host,
+                    part_base_bytes: mb.first_lba * BLOCK as u64,
+                    cached_lba: 0,
+                    cache_valid: false,
+                    cache: [0u8; BLOCK],
+                };
+                mpss_pas_boot(&mut mpss_reader, &bpb, efs_info);
+            }
         }
 
         diag(4, host.scsi_reads);
@@ -1584,6 +1597,15 @@ mod hw {
     const MPSS_DTB_LOAD_VA: usize = 0x2f00_0000; // PA 0x9b00_0000..0x9b08_0000 (512 KiB uncached)
     const MPSS_DTB_LOAD_PA: u64 = 0x9b00_0000;
     const MPSS_DTB_MAX_SPAN: u32 = 0x0008_0000;
+    const MPSS_RMTFS_DMA_PA: u64 = 0xb800_0000;
+    const MPSS_RMTFS_DMA_SIZE: u64 = 0x0040_0000; // 4 MiB shared (HLOS + MSS_MSA)
+    const MPSS_MEMSHARE_C1_PA: u64 = 0xb840_0000;
+    const MPSS_MEMSHARE_C1_SIZE: u64 = 0x0050_0000; // 5 MiB (MSS_MSA)
+    const MPSS_MEMSHARE_C6_PA: u64 = 0xb8a0_0000;
+    const MPSS_MEMSHARE_C6_SIZE: u64 = 0x0040_0000; // 4 MiB shared (HLOS + MSS_MSA)
+    const MPSS_EFS_STAGE_VA: usize = 0x3000_0000; // PA 0xb900_0000..0xba00_0000 (16 MiB cacheable)
+    const MPSS_EFS_HDR_OFF: usize = 0x00fe_0000;
+    const MPSS_EFS_MAGIC: u32 = 0x3153_4645; // "EFS1"
 
     const SMC_SLOT_INFO: u32 = 20;
     const SMC_SLOT_INIT: u32 = 21;
@@ -1924,8 +1946,8 @@ mod hw {
         smem_publish_smp2p_for(poff, psize, 429, 2, 3, true)
     }
 
-    fn scm_assign_mem_single(pa: u64, size: u64, src_vmid: u32, dst_vmid: u32, dst_perm: u32) -> (u64, u64) {
-        let Some(desc) = scm_assign::build(SCM_ASSIGN_PA, pa, size, src_vmid, &[(dst_vmid, dst_perm)]) else {
+    fn scm_assign_mem_multi(pa: u64, size: u64, src_vmid: u32, dsts: &[(u32, u32)]) -> (u64, u64) {
+        let Some(desc) = scm_assign::build(SCM_ASSIGN_PA, pa, size, src_vmid, dsts) else {
             return (0xdead_0001, 0);
         };
         let dst = (PAS_META_VA + SCM_ASSIGN_OFF) as *mut u64;
@@ -1943,6 +1965,89 @@ mod hw {
             )
         };
         (rc, r1)
+    }
+
+    fn scm_assign_mem_single(pa: u64, size: u64, src_vmid: u32, dst_vmid: u32, dst_perm: u32) -> (u64, u64) {
+        scm_assign_mem_multi(pa, size, src_vmid, &[(dst_vmid, dst_perm)])
+    }
+
+    /// Strictly READ-ONLY snapshot of LUN 5 (`sdf`) modem EFS partitions into volatile RAM
+    /// (`MPSS_EFS_STAGE_VA`, 16 MiB). Contains ZERO UFS writes; all modem writes stay in DRAM.
+    fn stage_mpss_efs_ro(host: &mut UfsHost) -> (u32, u32, u32, u32) {
+        let t0 = now_ms();
+        let hdr = (MPSS_EFS_STAGE_VA + MPSS_EFS_HDR_OFF) as *mut u32;
+        civac(MPSS_EFS_STAGE_VA + MPSS_EFS_HDR_OFF, 64);
+        if unsafe { hdr.add(0).read_volatile() == MPSS_EFS_MAGIC && hdr.add(1).read_volatile() == 1 } {
+            return (
+                MPSS_EFS_MAGIC,
+                unsafe { hdr.add(6).read_volatile() },
+                unsafe { hdr.add(7).read_volatile() },
+                0,
+            );
+        }
+        let Ok((_, found)) = parse_gpt_lun(host, 5, &[b"modemst1", b"modemst2", b"fsg", b"fsc"]) else {
+            return (0, 0, 0, now_ms().wrapping_sub(t0));
+        };
+        const LAYOUT: [(usize, usize); 4] = [
+            (0x0000_0000, 0x0040_0000), // modemst1 (4 MiB)
+            (0x0040_0000, 0x0040_0000), // modemst2 (4 MiB)
+            (0x0080_0000, 0x0040_0000), // fsg (4 MiB)
+            (0x00c0_0000, 0x0002_0000), // fsc (128 KiB)
+        ];
+        let scratch: &mut [u8; 65536] = unsafe { &mut *core::ptr::addr_of_mut!(PAS_SCRATCH) };
+        let mut mask = 0u32;
+        let mut sizes = [0u32; 4];
+        let mut total = 0u32;
+        host.lun = 5;
+        for idx in 0..4usize {
+            let (dst_off, cap) = LAYOUT[idx];
+            if let Some(p) = found[idx] {
+                let blocks = p.last_lba.saturating_sub(p.first_lba).saturating_add(1);
+                let want_bytes = (blocks.saturating_mul(BLOCK as u64)).min(cap as u64) as usize;
+                let mut done = 0usize;
+                let mut ok = true;
+                while done < want_bytes {
+                    let lba = (p.first_lba as u32).wrapping_add((done / BLOCK) as u32);
+                    let rem_blks = (want_bytes - done) / BLOCK;
+                    let cnt = rem_blks.min(RUN_BLOCKS);
+                    if cnt == 0 {
+                        break;
+                    }
+                    if host.read_blocks(lba, cnt as u16, &mut scratch[..cnt * BLOCK]).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            scratch.as_ptr(),
+                            (MPSS_EFS_STAGE_VA + dst_off + done) as *mut u8,
+                            cnt * BLOCK,
+                        );
+                    }
+                    done += cnt * BLOCK;
+                }
+                if ok && done == want_bytes {
+                    civac(MPSS_EFS_STAGE_VA + dst_off, done);
+                    mask |= 1u32 << idx;
+                    sizes[idx] = done as u32;
+                    total = total.wrapping_add(done as u32);
+                }
+            }
+        }
+        let elapsed = now_ms().wrapping_sub(t0);
+        unsafe {
+            hdr.add(0).write_volatile(MPSS_EFS_MAGIC);
+            hdr.add(2).write_volatile(sizes[0]);
+            hdr.add(3).write_volatile(sizes[1]);
+            hdr.add(4).write_volatile(sizes[2]);
+            hdr.add(5).write_volatile(sizes[3]);
+            hdr.add(6).write_volatile(mask);
+            hdr.add(7).write_volatile(total);
+            dsb();
+            hdr.add(1).write_volatile(u32::from(mask == 0x0f));
+        }
+        civac(MPSS_EFS_STAGE_VA + MPSS_EFS_HDR_OFF, 64);
+        (MPSS_EFS_MAGIC, mask, total, elapsed)
     }
 
     fn format_seg_name(prefix: &[u8], idx: u8, out: &mut [u8; 16]) -> usize {
@@ -2535,15 +2640,19 @@ mod hw {
     }
 
     // ========================================================================
-    // M10A: Strictly read-only Modem MPSS PAS boot (modem_dtb 0x26 + modem 4)
+    // M10A/M10B: Strictly read-only Modem MPSS PAS boot + RMTFS/MEMSHARE assign
     // ========================================================================
-    fn mpss_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb) {
+    fn mpss_pas_boot(reader: &mut UfsPartReader, bpb: &FatBpb, efs_info: (u32, u32, u32, u32)) {
         let t0 = now_ms();
         for i in 0..48 {
             mdiag(i, 0);
         }
         mdiag(0, MPSS_DIAG_MAGIC);
         mdiag(1, 1);
+        mdiag(43, efs_info.0);
+        mdiag(44, efs_info.1);
+        mdiag(45, efs_info.2);
+        mdiag(46, efs_info.3);
 
         // Warm-restart guard: if MPSS already populated SMEM host (0, 1) RX FIFO 480,
         // NEVER write to MPSS_LOAD_VA / MPSS_DTB_LOAD_VA or re-invoke assign/PAS SMCs.
@@ -2602,6 +2711,42 @@ mod hw {
             dsm_mask |= 1u32 << idx;
         }
         mdiag(4, dsm_mask);
+        // 1b. Assign RMTFS shared DMA (4 MiB: HLOS+MSS_MSA) and MEMSHARE C1 (5 MiB: MSS_MSA) / C6 (4 MiB: HLOS+MSS_MSA).
+        let mut extra_mask = 0u32;
+        let (rm_rc, rm_r1) = scm_assign_mem_multi(
+            MPSS_RMTFS_DMA_PA,
+            MPSS_RMTFS_DMA_SIZE,
+            scm_assign::VMID_HLOS,
+            &[
+                (scm_assign::VMID_HLOS, scm_assign::PERM_RW),
+                (scm_assign::VMID_MSS_MSA, scm_assign::PERM_RW),
+            ],
+        );
+        mdiag(40, if rm_rc != 0 { rm_rc as u32 } else { rm_r1 as u32 });
+        if rm_rc == 0 && rm_r1 == 0 { extra_mask |= 1 << 0; }
+
+        let (m1_rc, m1_r1) = scm_assign_mem_single(
+            MPSS_MEMSHARE_C1_PA,
+            MPSS_MEMSHARE_C1_SIZE,
+            scm_assign::VMID_HLOS,
+            scm_assign::VMID_MSS_MSA,
+            scm_assign::PERM_RW,
+        );
+        mdiag(41, if m1_rc != 0 { m1_rc as u32 } else { m1_r1 as u32 });
+        if m1_rc == 0 && m1_r1 == 0 { extra_mask |= 1 << 1; }
+
+        let (m6_rc, m6_r1) = scm_assign_mem_multi(
+            MPSS_MEMSHARE_C6_PA,
+            MPSS_MEMSHARE_C6_SIZE,
+            scm_assign::VMID_HLOS,
+            &[
+                (scm_assign::VMID_HLOS, scm_assign::PERM_RW),
+                (scm_assign::VMID_MSS_MSA, scm_assign::PERM_RW),
+            ],
+        );
+        mdiag(42, if m6_rc != 0 { m6_rc as u32 } else { m6_r1 as u32 });
+        if m6_rc == 0 && m6_r1 == 0 { extra_mask |= 1 << 2; }
+        mdiag(39, extra_mask);
         mdiag(1, 2);
 
         // 2. AOSS QMP load_state=on for "modem".

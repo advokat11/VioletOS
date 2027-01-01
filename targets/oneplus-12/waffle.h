@@ -46,7 +46,9 @@ static inline seL4_Word board_pa(seL4_Word pa) {
 #endif
 #ifdef WAFFLE_MPSS
     if((pa>=0x8bc00000 && pa<0x99e00000) ||
-       (pa>=0x9b000000 && pa<0x9b080000)) return pa; // MPSS ELF + MPSS DTB
+       (pa>=0x9b000000 && pa<0x9b080000) ||
+       (pa>=0xb8000000 && pa<0xb8400000) ||
+       (pa>=0xb9000000 && pa<0xba000000)) return pa; // MPSS ELF, DTB, RMTFS DMA (4M), EFS RAM stage (16M)
 #endif
 #ifdef WAFFLE_AUDIO
     if(pa==0x150aa000) return pa; // apps-smmu CB42

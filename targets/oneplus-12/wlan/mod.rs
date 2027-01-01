@@ -384,22 +384,111 @@ mod tests {
             io.mem[desc + 12..desc + 16].copy_from_slice(&(rx_head as u32).to_le_bytes());
         };
 
+        struct MockBacking {
+            dma: Vec<u8>,
+            efs: Vec<u8>,
+        }
+        impl mpss::RmtfsBacking for MockBacking {
+            fn rmtfs_ready(&self) -> bool { true }
+            fn memshare_ready(&self) -> bool { true }
+            fn rmtfs_dma_pa(&self) -> u64 { 0xb800_0000 }
+            fn rmtfs_dma_len(&self) -> usize { self.dma.len() }
+            fn memshare_c1_pa(&self) -> u64 { 0xb840_0000 }
+            fn memshare_c1_len(&self) -> u32 { 0x0050_0000 }
+            fn memshare_c6_pa(&self) -> u64 { 0xb8a0_0000 }
+            fn memshare_c6_len(&self) -> u32 { 0x0040_0000 }
+            fn file_size(&self, id: u32) -> usize { if (1..=4).contains(&id) { self.efs.len() } else { 0 } }
+            fn copy_iovec(&mut self, _id: u32, file_off: usize, dma_off: usize, bytes: usize, write: bool) -> bool {
+                if write {
+                    self.efs[file_off..file_off + bytes].copy_from_slice(&self.dma[dma_off..dma_off + bytes]);
+                } else {
+                    self.dma[dma_off..dma_off + bytes].copy_from_slice(&self.efs[file_off..file_off + bytes]);
+                }
+                true
+            }
+        }
+        let mut backing = MockBacking { dma: vec![0u8; 4096], efs: vec![0x5a; 4096] };
+
         let mut link = mpss::MpssLink::new();
-        assert!(link.poll(&mut io)); // sends CMD_VERSION
+        assert!(link.poll(&mut io, &mut backing, 10)); // sends CMD_VERSION
         assert_eq!(link.state_code(), 1);
         assert_eq!(io.kicks, 1);
 
-        // Simulate MPSS VERSION_ACK + OPEN("IPCRTR", rcid=7) + OPEN_ACK(1) + INTENT(512, iid=9)
+        // Simulate MPSS VERSION_ACK + OPEN("IPCRTR", rcid=7) + OPEN_ACK(1) + 6 INTENTs(512)
         push_rx(&mut io, mpss::CMD_VERSION_ACK, 1, mpss::GLINK_FEATURE_INTENT_REUSE, &[]);
         push_rx(&mut io, mpss::CMD_OPEN, 7, 7, b"IPCRTR\0");
         push_rx(&mut io, mpss::CMD_OPEN_ACK, mpss::CH_IPCRTR, 0, &[]);
-        let mut intent_body = [0u8; 8];
-        intent_body[0..4].copy_from_slice(&512u32.to_le_bytes());
-        intent_body[4..8].copy_from_slice(&9u32.to_le_bytes());
-        push_rx(&mut io, mpss::CMD_INTENT, 7, 1, &intent_body);
-        assert!(link.poll(&mut io));
+        for iid in 9..15u32 {
+            let mut intent_body = [0u8; 8];
+            intent_body[0..4].copy_from_slice(&512u32.to_le_bytes());
+            intent_body[4..8].copy_from_slice(&iid.to_le_bytes());
+            push_rx(&mut io, mpss::CMD_INTENT, 7, 1, &intent_body);
+        }
+        assert!(link.poll(&mut io, &mut backing, 20));
         assert!(link.hello_sent);
+        assert!(link.servers_announced);
         assert_eq!(link.state_code(), 4);
+
+        // Test RMTFS OPEN + ALLOC_BUFF + RW_IOVEC read
+        let mut rmt = mpss::RmtfsState::new();
+        let mut req = [0u8; 64];
+        let mut rsp = [0u8; 64];
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 1, 1);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, b"/boot/modem_fs1\0"));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = rmt.handle(&mut backing, &req[..rlen], &mut rsp);
+        assert_eq!(mpss::qmi_parse_result(&rsp[..n]), Some((0, 0)));
+        assert_eq!(rmt.last_id, 1);
+
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 2, 4);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, &1u32.to_le_bytes()));
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 2, &4096u32.to_le_bytes()));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = rmt.handle(&mut backing, &req[..rlen], &mut rsp);
+        assert_eq!(mpss::qmi_parse_result(&rsp[..n]), Some((0, 0)));
+        assert_eq!(&rsp[17..25], &0xb800_0000u64.to_le_bytes());
+
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 3, 3);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, &1u32.to_le_bytes()));
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 2, &[0u8])); // READ
+        let mut iov = [0u8; 13];
+        iov[0] = 1;
+        iov[1..5].copy_from_slice(&0u32.to_le_bytes());
+        iov[5..9].copy_from_slice(&0xb800_0000u32.to_le_bytes());
+        iov[9..13].copy_from_slice(&2u32.to_le_bytes()); // 2 sectors = 1024 B
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 3, &iov));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = rmt.handle(&mut backing, &req[..rlen], &mut rsp);
+        assert_eq!(mpss::qmi_parse_result(&rsp[..n]), Some((0, 0)));
+        assert_eq!(rmt.bytes_read, 1024);
+        assert!(backing.dma[..1024].iter().all(|&b| b == 0x5a));
+
+        // Test MEMSHARE QUERY + ALLOC for client 1
+        let mut ms = mpss::MemshareState::new();
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 1, 0x24);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, &1u32.to_le_bytes()));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = ms.handle(&backing, &req[..rlen], &mut rsp);
+        assert_eq!(mpss::qmi_parse_result(&rsp[..n]), Some((0, 0)));
+        assert_eq!(&rsp[17..21], &0x0050_0000u32.to_le_bytes());
+
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 2, 0x22);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, &0x0020_0000u32.to_le_bytes()));
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 2, &1u32.to_le_bytes()));
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 3, &0u32.to_le_bytes()));
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 4, &7u32.to_le_bytes()));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = ms.handle(&backing, &req[..rlen], &mut rsp);
+        assert_eq!(mpss::qmi_parse_result(&rsp[..n]), Some((0, 0)));
+        assert_eq!(ms.alloc_ok, 1);
+
+        // Test PD_MAPPER gps/gps_service -> msm/modem/root_pd
+        let mut pd_rsp = [0u8; 128];
+        let mut off = mpss::qmi_init_msg(&mut req, 0, 1, 0x21);
+        assert!(mpss::qmi_add_tlv(&mut req, &mut off, 1, b"gps/gps_service"));
+        let rlen = mpss::qmi_finish(&mut req, off);
+        let n = mpss::pd_mapper_handle(&req[..rlen], &mut pd_rsp);
+        assert_eq!(mpss::qmi_parse_result(&pd_rsp[..n]), Some((0, 0)));
 
         // Simulate MPSS QRTR NEW_SERVER(DMS=0x02, inst=1, node=0, port=42) + NEW_LOOKUP(RMTFS=0x0e)
         let make_ctrl = |qtype: u32, svc: u32, inst: u32, node: u32, port: u32| -> Vec<u8> {
@@ -419,15 +508,31 @@ mod tests {
         };
         let dms = make_ctrl(mpss::QRTR_TYPE_NEW_SERVER, mpss::QMI_SVC_DMS, 1, 0, 42);
         push_rx(&mut io, mpss::CMD_TX_DATA, 7, 101, &dms);
-        let rmt = make_ctrl(mpss::QRTR_TYPE_NEW_LOOKUP, mpss::QMI_SVC_RMTFS, 0, 0, 77);
-        push_rx(&mut io, mpss::CMD_TX_DATA, 7, 102, &rmt);
+        let rmt_lkp = make_ctrl(mpss::QRTR_TYPE_NEW_LOOKUP, mpss::QMI_SVC_RMTFS, 0, 0, 77);
+        push_rx(&mut io, mpss::CMD_TX_DATA, 7, 102, &rmt_lkp);
 
-        assert!(link.poll(&mut io));
-        assert_eq!(link.state_code(), 5);
+        assert!(link.poll(&mut io, &mut backing, 30));
+        assert_eq!(link.state_code(), 6);
         assert_eq!(link.server_count, 1);
         assert_eq!(link.servers[0], mpss::QrtrService { service: 0x02, instance: 1, node: 0, port: 42 });
         assert_eq!(link.lookup_count, 1);
         assert_eq!(link.lookups[0].service, mpss::QMI_SVC_RMTFS);
         assert_eq!(link.known_svc_mask, (1 << 0) | (1 << 1));
+
+        // Verify GSM-7 PLMN decoder ("T-Mobile" in 7 packed bytes)
+        let raw_tmo = b"T-Mobile";
+        let mut packed = [0u8; 7];
+        for (i, &c) in raw_tmo.iter().enumerate() {
+            let bit = i * 7;
+            let idx = bit >> 3;
+            let sh = bit & 7;
+            packed[idx] |= (c & 0x7f) << sh;
+            if sh > 1 && idx + 1 < packed.len() {
+                packed[idx + 1] |= (c & 0x7f) >> (8 - sh);
+            }
+        }
+        let mut plmn = [0u8; 24];
+        mpss::decode_plmn_name(&packed, &mut plmn);
+        assert_eq!(&plmn[..8], b"T-Mobile");
     }
 }

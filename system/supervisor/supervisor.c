@@ -1373,6 +1373,15 @@ static struct device_page devices[] = {
     {STORAGE, 0xb2a00000, 0x0ce00000, 0, 20},
 #endif
 #endif
+#ifdef WAFFLE_MPSS
+    // OnePlus 12: 4 MiB uncached RMTFS shared DMA window (RADIO) + 16 MiB cacheable
+    // volatile RAM EFS snapshot (STORAGE RW, shared RW to RADIO at 0x11000000).
+    {RADIO, 0xb8000000, 0x10000000, 0, 21}, {RADIO, 0xb8200000, 0x10200000, 0, 21},
+    {STORAGE, 0xb9000000, 0x30000000, 0, 21}, {STORAGE, 0xb9200000, 0x30200000, 0, 21},
+    {STORAGE, 0xb9400000, 0x30400000, 0, 21}, {STORAGE, 0xb9600000, 0x30600000, 0, 21},
+    {STORAGE, 0xb9800000, 0x30800000, 0, 21}, {STORAGE, 0xb9a00000, 0x30a00000, 0, 21},
+    {STORAGE, 0xb9c00000, 0x30c00000, 0, 21}, {STORAGE, 0xb9e00000, 0x30e00000, 0, 21},
+#endif
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
@@ -2533,6 +2542,7 @@ static void wire(void) {
 #endif
 #ifdef WAFFLE_MPSS
                     && !(devices[i].pa >= 0x8bc00000 && devices[i].pa < 0x9b080000)
+                    && !(devices[i].pa >= 0xb8000000 && devices[i].pa < 0xb8400000)
 #endif
                    ) ? seL4_ARM_PageCacheable : 0;
 #endif
@@ -2977,6 +2987,7 @@ static void wire(void) {
 #endif
 #ifdef WAFFLE_MPSS
         && !(d.pa >= 0x8bc00000 && d.pa < 0x9b080000)
+        && !(d.pa >= 0xb8000000 && d.pa < 0xb8400000)
 #endif
        ) attrs |= seL4_ARM_PageCacheable;
     for (unsigned k = 0; k < d.pieces; k++) {
